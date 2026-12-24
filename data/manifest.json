@@ -1,0 +1,327 @@
+{
+  "dataset": "NYISO Day-Ahead Zonal LBMP (N.Y.C.) + Day-Ahead ISO Load Forecast (N.Y.C. & NYCA)",
+  "dst_policy": {
+    "fall_back": "Duplicate hour 01:00 (EDT/EST) averaged as 0.5*(h01_a + h01_b); flagged fall_avg",
+    "spring_forward": "Missing hour 02:00 linearly interpolated as 0.5*(h01 + h03); flagged spring_interp"
+  },
+  "files": {
+    "nyiso_nyc_panel_2024_2025.csv": {
+      "bytes": 1091532,
+      "role": "derived_panel_csv",
+      "sha256": "a859e3a537f74a528374fbe4b7b8e1bae8808a3c92825b73dceca567f8d84b0f"
+    },
+    "raw/20231201isolf_csv.zip": {
+      "bytes": 140961,
+      "role": "raw_nyiso_zip",
+      "sha256": "557f591df55d35ec28890f17793ca04a3aca0f146bb6a2cf31bd3fe52cd051d0",
+      "source_url": "https://mis.nyiso.com/public/csv/isolf/20231201isolf_csv.zip"
+    },
+    "raw/20240101damlbmp_zone_csv.zip": {
+      "bytes": 118901,
+      "role": "raw_nyiso_zip",
+      "sha256": "bdc73a2614787e93e3cea8cd17a1eb032dc862ec7f31d59075caba3e0a945f72",
+      "source_url": "https://mis.nyiso.com/public/csv/damlbmp/20240101damlbmp_zone_csv.zip"
+    },
+    "raw/20240101isolf_csv.zip": {
+      "bytes": 140763,
+      "role": "raw_nyiso_zip",
+      "sha256": "56fcec8b37f6851dd9165eb09bb64fb77d561ecb836fa12fd9763554e8be5f1d",
+      "source_url": "https://mis.nyiso.com/public/csv/isolf/20240101isolf_csv.zip"
+    },
+    "raw/20240201damlbmp_zone_csv.zip": {
+      "bytes": 104572,
+      "role": "raw_nyiso_zip",
+      "sha256": "64d7adf7f10e02b199a27ad213c00e512f8af5269eb2d600a66a40922e541c5e",
+      "source_url": "https://mis.nyiso.com/public/csv/damlbmp/20240201damlbmp_zone_csv.zip"
+    },
+    "raw/20240201isolf_csv.zip": {
+      "bytes": 131108,
+      "role": "raw_nyiso_zip",
+      "sha256": "46d6346adfdccd1daaa31a6b0dc1083bd1cf433c130834396dabe4a8b0fd0df7",
+      "source_url": "https://mis.nyiso.com/public/csv/isolf/20240201isolf_csv.zip"
+    },
+    "raw/20240301damlbmp_zone_csv.zip": {
+      "bytes": 102705,
+      "role": "raw_nyiso_zip",
+      "sha256": "7bcf8b74308aff9bd5766ac982ea174d46c1f412f7b5c7f44d9305b7bea2d3bc",
+      "source_url": "https://mis.nyiso.com/public/csv/damlbmp/20240301damlbmp_zone_csv.zip"
+    },
+    "raw/20240301isolf_csv.zip": {
+      "bytes": 138415,
+      "role": "raw_nyiso_zip",
+      "sha256": "e2918300b6364bd5e88fc0f824adeca999b20fa61c0d931a2ecb3e5f5cbabc89",
+      "source_url": "https://mis.nyiso.com/public/csv/isolf/20240301isolf_csv.zip"
+    },
+    "raw/20240401damlbmp_zone_csv.zip": {
+      "bytes": 101970,
+      "role": "raw_nyiso_zip",
+      "sha256": "4246824880f5bcb6663397ac00117e177a37a10f4236f0e735596a06e5d0116c",
+      "source_url": "https://mis.nyiso.com/public/csv/damlbmp/20240401damlbmp_zone_csv.zip"
+    },
+    "raw/20240401isolf_csv.zip": {
+      "bytes": 132511,
+      "role": "raw_nyiso_zip",
+      "sha256": "d0d232937005b99948b23bcddde8b460a5e6d3a70cafc40fc9eb29e3c80d14db",
+      "source_url": "https://mis.nyiso.com/public/csv/isolf/20240401isolf_csv.zip"
+    },
+    "raw/20240501damlbmp_zone_csv.zip": {
+      "bytes": 106126,
+      "role": "raw_nyiso_zip",
+      "sha256": "49e66b29fb70f666d4ebc2e5edb3129713a00e77728da12157bdaca6c6aeccd3",
+      "source_url": "https://mis.nyiso.com/public/csv/damlbmp/20240501damlbmp_zone_csv.zip"
+    },
+    "raw/20240501isolf_csv.zip": {
+      "bytes": 138510,
+      "role": "raw_nyiso_zip",
+      "sha256": "16aa1a4d245f190ee192d7f1f00e418f45a1dc7c6928e9f0daf7374193d4a4aa",
+      "source_url": "https://mis.nyiso.com/public/csv/isolf/20240501isolf_csv.zip"
+    },
+    "raw/20240601damlbmp_zone_csv.zip": {
+      "bytes": 108958,
+      "role": "raw_nyiso_zip",
+      "sha256": "20099071bae810cc165e35a328f618419c01fdfb731a3b409e776f12210d9428",
+      "source_url": "https://mis.nyiso.com/public/csv/damlbmp/20240601damlbmp_zone_csv.zip"
+    },
+    "raw/20240601isolf_csv.zip": {
+      "bytes": 139406,
+      "role": "raw_nyiso_zip",
+      "sha256": "e0cfdfe4be064f15142416783fbc1ec59f5c8d93e1ee42a550ce1f109efd804d",
+      "source_url": "https://mis.nyiso.com/public/csv/isolf/20240601isolf_csv.zip"
+    },
+    "raw/20240701damlbmp_zone_csv.zip": {
+      "bytes": 115124,
+      "role": "raw_nyiso_zip",
+      "sha256": "8973ca7036bac839097acda4f57880f75c48e2cc7ca7e3c140a451b40ccc3518",
+      "source_url": "https://mis.nyiso.com/public/csv/damlbmp/20240701damlbmp_zone_csv.zip"
+    },
+    "raw/20240701isolf_csv.zip": {
+      "bytes": 145342,
+      "role": "raw_nyiso_zip",
+      "sha256": "e5302c71959db49bd12cb702cfee95280a697e93c1e09cb27421b5ddcdd50d48",
+      "source_url": "https://mis.nyiso.com/public/csv/isolf/20240701isolf_csv.zip"
+    },
+    "raw/20240801damlbmp_zone_csv.zip": {
+      "bytes": 108850,
+      "role": "raw_nyiso_zip",
+      "sha256": "58b33393fbc14539db2761c595501fbef66c1ac8334011773dde58c1dffda4bc",
+      "source_url": "https://mis.nyiso.com/public/csv/damlbmp/20240801damlbmp_zone_csv.zip"
+    },
+    "raw/20240801isolf_csv.zip": {
+      "bytes": 142705,
+      "role": "raw_nyiso_zip",
+      "sha256": "cb3386b20dc951c54e9f7b51affa6ef95796c79e2a1de2481fe026827bd963b1",
+      "source_url": "https://mis.nyiso.com/public/csv/isolf/20240801isolf_csv.zip"
+    },
+    "raw/20240901damlbmp_zone_csv.zip": {
+      "bytes": 104993,
+      "role": "raw_nyiso_zip",
+      "sha256": "5949207161d04c128bd076caae163a0db79625a3f8fc82d790a5b731acca38e1",
+      "source_url": "https://mis.nyiso.com/public/csv/damlbmp/20240901damlbmp_zone_csv.zip"
+    },
+    "raw/20240901isolf_csv.zip": {
+      "bytes": 135346,
+      "role": "raw_nyiso_zip",
+      "sha256": "cf65824721fcc15a6551c1163821eff560ef1348528dc5f68b4b3a4f5eade541",
+      "source_url": "https://mis.nyiso.com/public/csv/isolf/20240901isolf_csv.zip"
+    },
+    "raw/20241001damlbmp_zone_csv.zip": {
+      "bytes": 107483,
+      "role": "raw_nyiso_zip",
+      "sha256": "fb29723d27228b1e91b1d0ffc11f3592d45e7eb39966affb32da03b365244f95",
+      "source_url": "https://mis.nyiso.com/public/csv/damlbmp/20241001damlbmp_zone_csv.zip"
+    },
+    "raw/20241001isolf_csv.zip": {
+      "bytes": 138330,
+      "role": "raw_nyiso_zip",
+      "sha256": "b2b90ee2016980bfd2a4c8e1a57673a125c58fb27cf080fc285488b7c1a7001a",
+      "source_url": "https://mis.nyiso.com/public/csv/isolf/20241001isolf_csv.zip"
+    },
+    "raw/20241101damlbmp_zone_csv.zip": {
+      "bytes": 108815,
+      "role": "raw_nyiso_zip",
+      "sha256": "fc0e247c42dd4cf089837480248a189ce2eada23c33c010881d065b5f4853c62",
+      "source_url": "https://mis.nyiso.com/public/csv/damlbmp/20241101damlbmp_zone_csv.zip"
+    },
+    "raw/20241101isolf_csv.zip": {
+      "bytes": 134763,
+      "role": "raw_nyiso_zip",
+      "sha256": "78b27db8fd0572ac0ddea9010146507f2665e0ca08aeac96241402cf3e812853",
+      "source_url": "https://mis.nyiso.com/public/csv/isolf/20241101isolf_csv.zip"
+    },
+    "raw/20241201damlbmp_zone_csv.zip": {
+      "bytes": 121290,
+      "role": "raw_nyiso_zip",
+      "sha256": "232b2b61d62c4272e94180066c344d6dd40e2473373876d8ff4ca889210aeac4",
+      "source_url": "https://mis.nyiso.com/public/csv/damlbmp/20241201damlbmp_zone_csv.zip"
+    },
+    "raw/20241201isolf_csv.zip": {
+      "bytes": 140972,
+      "role": "raw_nyiso_zip",
+      "sha256": "563db089caaf7610430eb9549344ca3bcbe57fcf9fabccabfa57f3ad31c32700",
+      "source_url": "https://mis.nyiso.com/public/csv/isolf/20241201isolf_csv.zip"
+    },
+    "raw/20250101damlbmp_zone_csv.zip": {
+      "bytes": 132068,
+      "role": "raw_nyiso_zip",
+      "sha256": "dd0de661a2eb63ee43c9e9ffa9cb4e73409e345b5751b5e5eb39e1f15897a1ca",
+      "source_url": "https://mis.nyiso.com/public/csv/damlbmp/20250101damlbmp_zone_csv.zip"
+    },
+    "raw/20250101isolf_csv.zip": {
+      "bytes": 141343,
+      "role": "raw_nyiso_zip",
+      "sha256": "74ad9d01497f2c97f54e784a58b794eb261baca15288ac62da67d5082702b54b",
+      "source_url": "https://mis.nyiso.com/public/csv/isolf/20250101isolf_csv.zip"
+    },
+    "raw/20250201damlbmp_zone_csv.zip": {
+      "bytes": 114140,
+      "role": "raw_nyiso_zip",
+      "sha256": "52e0e2e4e69cbe6128886406cc0c4413f0c573453d0ad3afaa13e71ab493131a",
+      "source_url": "https://mis.nyiso.com/public/csv/damlbmp/20250201damlbmp_zone_csv.zip"
+    },
+    "raw/20250201isolf_csv.zip": {
+      "bytes": 126070,
+      "role": "raw_nyiso_zip",
+      "sha256": "e9708a9c00c267462dd943a69261ceae0034c40af54703ed876dfb3deb39965b",
+      "source_url": "https://mis.nyiso.com/public/csv/isolf/20250201isolf_csv.zip"
+    },
+    "raw/20250301damlbmp_zone_csv.zip": {
+      "bytes": 113173,
+      "role": "raw_nyiso_zip",
+      "sha256": "b9a2c9e74f2916c16919ba3b2d880667c02b017b085b5813dbdeb1c556222044",
+      "source_url": "https://mis.nyiso.com/public/csv/damlbmp/20250301damlbmp_zone_csv.zip"
+    },
+    "raw/20250301isolf_csv.zip": {
+      "bytes": 138638,
+      "role": "raw_nyiso_zip",
+      "sha256": "5a3c226a8c9017780e847c93e7a5738151cb0ae7e6b61782907182e8a3061532",
+      "source_url": "https://mis.nyiso.com/public/csv/isolf/20250301isolf_csv.zip"
+    },
+    "raw/20250401damlbmp_zone_csv.zip": {
+      "bytes": 109549,
+      "role": "raw_nyiso_zip",
+      "sha256": "f8d7d67d364f9eefd306d4b509d8ea3a0e68b95ea926fb779ef592304ac810bc",
+      "source_url": "https://mis.nyiso.com/public/csv/damlbmp/20250401damlbmp_zone_csv.zip"
+    },
+    "raw/20250401isolf_csv.zip": {
+      "bytes": 133259,
+      "role": "raw_nyiso_zip",
+      "sha256": "0e2a3ce284a83fb97c202f65caa61d10cce046405a4a16e748163d4dd402dc3c",
+      "source_url": "https://mis.nyiso.com/public/csv/isolf/20250401isolf_csv.zip"
+    },
+    "raw/20250501damlbmp_zone_csv.zip": {
+      "bytes": 113923,
+      "role": "raw_nyiso_zip",
+      "sha256": "9cb2e545d4219947619ef68813b84a25bd48e7cb51fafe7b4a9769b46a4791ff",
+      "source_url": "https://mis.nyiso.com/public/csv/damlbmp/20250501damlbmp_zone_csv.zip"
+    },
+    "raw/20250501isolf_csv.zip": {
+      "bytes": 136885,
+      "role": "raw_nyiso_zip",
+      "sha256": "c277a2fadec444a09e1af0e82ff6924331c82888eec04919904c83efd0d35b5e",
+      "source_url": "https://mis.nyiso.com/public/csv/isolf/20250501isolf_csv.zip"
+    },
+    "raw/20250601damlbmp_zone_csv.zip": {
+      "bytes": 109288,
+      "role": "raw_nyiso_zip",
+      "sha256": "d61ac54ab24e2ab72bb2261243febf9d1ced25d19dd5965500333eef9b042b13",
+      "source_url": "https://mis.nyiso.com/public/csv/damlbmp/20250601damlbmp_zone_csv.zip"
+    },
+    "raw/20250601isolf_csv.zip": {
+      "bytes": 138929,
+      "role": "raw_nyiso_zip",
+      "sha256": "66edca7abc90133c99bc0e5c0b0638d4c899a3837b3d96d1f7008f2a1a8b5642",
+      "source_url": "https://mis.nyiso.com/public/csv/isolf/20250601isolf_csv.zip"
+    },
+    "raw/20250701damlbmp_zone_csv.zip": {
+      "bytes": 115561,
+      "role": "raw_nyiso_zip",
+      "sha256": "7d1ab5b53bbf60fda665e291411aacd5eb69cdbe92353ffb6475cf0d75eff8fe",
+      "source_url": "https://mis.nyiso.com/public/csv/damlbmp/20250701damlbmp_zone_csv.zip"
+    },
+    "raw/20250701isolf_csv.zip": {
+      "bytes": 145739,
+      "role": "raw_nyiso_zip",
+      "sha256": "e8191343191c5358245732b4e37cb138a08cd5845801119c4a4369f21dab0fd0",
+      "source_url": "https://mis.nyiso.com/public/csv/isolf/20250701isolf_csv.zip"
+    },
+    "raw/20250801damlbmp_zone_csv.zip": {
+      "bytes": 108509,
+      "role": "raw_nyiso_zip",
+      "sha256": "0428dcfeeb1507c54a894ad3296a1dce7eb646c211444809e27479fc1082e337",
+      "source_url": "https://mis.nyiso.com/public/csv/damlbmp/20250801damlbmp_zone_csv.zip"
+    },
+    "raw/20250801isolf_csv.zip": {
+      "bytes": 143010,
+      "role": "raw_nyiso_zip",
+      "sha256": "5fe3bb070bdb2edc81b92e039a57bf1ace76e4f1ffd5bacc0c4be9d608f6ab5e",
+      "source_url": "https://mis.nyiso.com/public/csv/isolf/20250801isolf_csv.zip"
+    },
+    "raw/20250901damlbmp_zone_csv.zip": {
+      "bytes": 113255,
+      "role": "raw_nyiso_zip",
+      "sha256": "5fcaf4eccb54522abae69b9e21d53cefa6e04d5fd81e1e9d974a3555017862d8",
+      "source_url": "https://mis.nyiso.com/public/csv/damlbmp/20250901damlbmp_zone_csv.zip"
+    },
+    "raw/20250901isolf_csv.zip": {
+      "bytes": 135258,
+      "role": "raw_nyiso_zip",
+      "sha256": "f14995774d17b77edded5e7beb753e1bfd42db4a34d7c9362709650da3ae8b0f",
+      "source_url": "https://mis.nyiso.com/public/csv/isolf/20250901isolf_csv.zip"
+    },
+    "raw/20251001damlbmp_zone_csv.zip": {
+      "bytes": 111125,
+      "role": "raw_nyiso_zip",
+      "sha256": "d328abff79d49ddf0300b31102a54ac8188e387f28423b9add78aadb08db9cde",
+      "source_url": "https://mis.nyiso.com/public/csv/damlbmp/20251001damlbmp_zone_csv.zip"
+    },
+    "raw/20251001isolf_csv.zip": {
+      "bytes": 138328,
+      "role": "raw_nyiso_zip",
+      "sha256": "c22d7e09ee69f6e10a740daa847b4ccb8fbda497d2a07400282dc638fee122da",
+      "source_url": "https://mis.nyiso.com/public/csv/isolf/20251001isolf_csv.zip"
+    },
+    "raw/20251101damlbmp_zone_csv.zip": {
+      "bytes": 108869,
+      "role": "raw_nyiso_zip",
+      "sha256": "a7761c608e37da08982b9514929726318f46faf3ec4920933dabbb9476ce8698",
+      "source_url": "https://mis.nyiso.com/public/csv/damlbmp/20251101damlbmp_zone_csv.zip"
+    },
+    "raw/20251101isolf_csv.zip": {
+      "bytes": 134977,
+      "role": "raw_nyiso_zip",
+      "sha256": "f9edd8af11a6ab03c63a3ec1909aa0476cc8bf011866941e2a79b8ccf6659944",
+      "source_url": "https://mis.nyiso.com/public/csv/isolf/20251101isolf_csv.zip"
+    },
+    "raw/20251201damlbmp_zone_csv.zip": {
+      "bytes": 122191,
+      "role": "raw_nyiso_zip",
+      "sha256": "c4ea75c17f000ffa0a03196ebc7ed83cb3870c2b0c6e82c749ade312902a9cb9",
+      "source_url": "https://mis.nyiso.com/public/csv/damlbmp/20251201damlbmp_zone_csv.zip"
+    },
+    "raw/20251201isolf_csv.zip": {
+      "bytes": 141995,
+      "role": "raw_nyiso_zip",
+      "sha256": "8a2812ce4299f235178a40d9653ff5dc124a487100919986c3ea36bf9d186d9a",
+      "source_url": "https://mis.nyiso.com/public/csv/isolf/20251201isolf_csv.zip"
+    }
+  },
+  "load_forecast_alignment": "strict_day_ahead_issue_d_minus_1",
+  "panel": {
+    "end_date": "2025-12-31",
+    "fall_back_days_averaged_h01": [
+      "2024-11-03",
+      "2025-11-02"
+    ],
+    "n_days": 731,
+    "n_rows": 17544,
+    "spring_forward_days_interpolated_h02": [
+      "2024-03-10",
+      "2025-03-09"
+    ],
+    "start_date": "2024-01-01"
+  },
+  "ptid": 61761,
+  "schema_version": 1,
+  "source_authority": "New York Independent System Operator (NYISO) MIS Public CSV Archive",
+  "zone": "N.Y.C."
+}
