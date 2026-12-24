@@ -3,8 +3,15 @@
 
 Primary Public Sources (NYISO Market Information System, mis.nyiso.com):
   1. Day-Ahead Market Zonal LBMP (`damlbmp_zone_csv.zip`), zone N.Y.C. (PTID 61761)
-  2. ISO Day-Ahead Load Forecast (`isolf_csv.zip`), strictly issued on day (d-1)
-     forecasting delivery day d for zones N.Y.C. and NYISO (NYCA system total)
+  2. ISO Load Forecast (`isolf_csv.zip`): for each delivery day d, reads the archived
+     member named `(d-1)isolf.csv` for zones N.Y.C. and NYISO (NYCA system total).
+     Vintage note: in the archived ZIPs, 727/731 selected members carry modification
+     timestamps on day d-2 (07:00-09:00), while 4 selected members (delivery days
+     2024-03-26, 2024-04-28, 2025-02-07, 2025-05-09; 5 across all 25 archives
+     including 20231227isolf.csv) are stamped 6-24 seconds after 05:00 on d-1.
+     NYISO's operating timeline closes DAM bids at 05:00 and publishes official
+     load forecasts at 08:00; archived ZIP timestamps cannot independently certify
+     historical public release times.
 
 DST Normalization (explicitly flagged in panel & manifest):
   - Spring-forward 23-hour days (2024-03-10, 2025-03-09): missing hour 02:00 is
@@ -175,8 +182,13 @@ def parse_damlbmp_for_month(zip_path: Path) -> dict[dt.date, dict[int, list[tupl
 
 
 def parse_isolf_index() -> dict[dt.date, dict[int, list[tuple[float, float]]]]:
-    """Load day-ahead load forecasts for each delivery day d from (d-1)isolf.csv."""
-    # Map issue_date -> (zip_path, member_name)
+    """Load archived load forecasts for each delivery day d from member `(d-1)isolf.csv`.
+
+    Note: filename date (d-1) indexes the archived member; ZIP member modification
+    timestamps are predominantly on d-2 (727/731 selected days, 07:00-09:00) with
+    4 selected members stamped 6-24s after 05:00 on d-1.
+    """
+    # Map filename_date -> (zip_path, member_name)
     issue_map: dict[dt.date, tuple[Path, str]] = {}
     for zip_path in sorted(RAW_DIR.glob("*isolf_csv.zip")):
         with zipfile.ZipFile(zip_path, "r") as zf:
@@ -190,10 +202,10 @@ def parse_isolf_index() -> dict[dt.date, dict[int, list[tuple[float, float]]]]:
     by_delivery_day: dict[dt.date, dict[int, list[tuple[float, float]]]] = {}
     cur = START_DATE
     while cur <= END_DATE:
-        issue_date = cur - dt.timedelta(days=1)
-        if issue_date not in issue_map:
-            raise ValueError(f"Missing day-ahead isolf file for issue_date={issue_date.isoformat()}")
-        zip_path, member = issue_map[issue_date]
+        file_date = cur - dt.timedelta(days=1)
+        if file_date not in issue_map:
+            raise ValueError(f"Missing archived isolf file for filename_date={file_date.isoformat()}")
+        zip_path, member = issue_map[file_date]
         target_prefix = cur.strftime("%m/%d/%Y")
         buckets: dict[int, list[tuple[float, float]]] = {}
         with zipfile.ZipFile(zip_path, "r") as zf:
@@ -313,7 +325,14 @@ def write_manifest(panel_meta: dict[str, object]) -> None:
         "source_authority": "New York Independent System Operator (NYISO) MIS Public CSV Archive",
         "zone": TARGET_ZONE,
         "ptid": int(TARGET_PTID),
-        "load_forecast_alignment": "strict_day_ahead_issue_d_minus_1",
+        "load_forecast_alignment": "archived_member_d_minus_1_isolf_csv",
+        "load_forecast_vintage_note": (
+            "727/731 selected ZIP members carry d-2 modification timestamps (07:00-09:00); "
+            "4 selected members (delivery days 2024-03-26, 2024-04-28, 2025-02-07, 2025-05-09; "
+            "5 across all 25 archives including 20231227isolf.csv) carry timestamps 6-24s after "
+            "05:00 on d-1. NYISO closes DAM bids at 05:00 and publishes official load forecasts at "
+            "08:00; archived ZIP mtimes cannot independently certify historical public release times."
+        ),
         "dst_policy": {
             "spring_forward": "Missing hour 02:00 linearly interpolated as 0.5*(h01 + h03); flagged spring_interp",
             "fall_back": "Duplicate hour 01:00 (EDT/EST) averaged as 0.5*(h01_a + h01_b); flagged fall_avg",

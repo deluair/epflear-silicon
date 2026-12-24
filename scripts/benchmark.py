@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Benchmark epflear_c, epflear_c_simd, epflear_arm64, and NumPy on NYISO 2024-2025.
 
-Writes canonical empirical + performance receipt to `results/nyiso_nyc_receipt.json`
-with zero private hostnames or absolute user paths.
+Uses interleaved rotating trials across all 3 algorithm-matched compiled binaries and
+writes the canonical empirical + convergence + performance receipt to
+`results/nyiso_nyc_receipt.json` with zero private hostnames or absolute user paths.
 """
 
 from __future__ import annotations
@@ -37,20 +38,34 @@ PANEL_CSV = REPO_ROOT / "data" / "nyiso_nyc_panel_2024_2025.csv"
 RECEIPT_PATH = REPO_ROOT / "results" / "nyiso_nyc_receipt.json"
 DIST_DIR = REPO_ROOT / "dist"
 
-# Canonical NYISO 2024-2025 LEAR specification (Lago et al. 2021)
+# Canonical NYISO 2024-2025 LEAR-variant specification (inspired by Lago et al. 2021)
 SPEC = {
+    "model_family": "LEAR variant (raw price levels, 56/84/364d windows, active-submatrix CD + AICc)",
     "windows": (56, 84, 364),
     "t_start": 364,
     "n_lam": 36,
     "lambda_min_ratio": 0.02,
-    "max_iter": 100,
+    "max_iter": 2000,
     "criterion": 0,  # AICc
     "criterion_name": "AICc",
     "nw_lags": 6,
+    "hln_horizon_h": 1,
+    "daily_l2_norm": "euclidean_sqrt_sum_sq",
     "cd_tol": 1e-4,
+    "cd_tol_scaling": "dimensionless_sigma_y (eff_tol = cd_tol * max(sd_y, 1.0))",
     "ridge_alpha": 0.05,
     "df_cap_frac": 0.50,
 }
+
+# Rotating trial permutations so thermal / turbo state cannot bias any single engine
+TRIAL_ORDERS = [
+    ("c", "simd", "arm"),
+    ("simd", "arm", "c"),
+    ("arm", "c", "simd"),
+    ("c", "arm", "simd"),
+    ("simd", "c", "arm"),
+    ("arm", "simd", "c"),
+]
 
 
 def sha256_file(path: Path) -> str:
@@ -83,19 +98,34 @@ def cpu_brand() -> str:
         return platform.processor() or platform.machine()
 
 
-def run_engine_timed(bin_path: Path, in_path: Path, out_path: Path, repeats: int) -> tuple[list[float], dict[str, object]]:
-    times: list[float] = []
-    last_res: dict[str, object] = {}
-    for _ in range(repeats):
-        subprocess.run([str(bin_path), str(in_path), str(out_path)], check=True)
-        last_res = read_output_bin(out_path)
-        times.append(float(last_res["elapsed_sec"]))
-    return times, last_res
+def run_interleaved_trials(
+    bins: dict[str, Path],
+    in_path: Path,
+    out_paths: dict[str, Path],
+    repeats: int,
+) -> tuple[dict[str, list[float]], dict[str, dict[str, object]], list[list[str]]]:
+    times: dict[str, list[float]] = {k: [] for k in bins}
+    last_res: dict[str, dict[str, object]] = {}
+    schedule: list[list[str]] = []
+
+    # One untimed warm-up pass per engine to populate instruction/data caches evenly
+    for key in ("c", "simd", "arm"):
+        subprocess.run([str(bins[key]), str(in_path), str(out_paths[key])], check=True)
+
+    for r_idx in range(repeats):
+        order = list(TRIAL_ORDERS[r_idx % len(TRIAL_ORDERS)])
+        schedule.append(order)
+        for key in order:
+            subprocess.run([str(bins[key]), str(in_path), str(out_paths[key])], check=True)
+            res = read_output_bin(out_paths[key])
+            times[key].append(float(res["elapsed_sec"]))
+            last_res[key] = res
+    return times, last_res, schedule
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Benchmark epflear-silicon engines on NYISO 2024-2025")
-    parser.add_argument("--repeats", type=int, default=3, help="Timed runs per compiled engine on full 360d NYISO")
+    parser.add_argument("--repeats", type=int, default=5, help="Interleaved rotating trials per compiled engine")
     parser.add_argument("--numpy-days", type=int, default=5, help="Days for Python/NumPy parity & speedup slice")
     args = parser.parse_args()
 
@@ -115,12 +145,18 @@ def main() -> int:
     test_dates = adates[t_start:]
     lam_ratio = float(SPEC["lambda_min_ratio"] ** (1.0 / (SPEC["n_lam"] - 1)))
 
+    spike_hours_panel = int(np.sum(Y > 200.0))
+    spike_hours_oos = int(np.sum(Y_test > 200.0))
+    max_lbmp_panel = float(np.max(Y))
+
     with tempfile.TemporaryDirectory() as td:
         tdp = Path(td)
         in_full = tdp / "nyiso_full.bin"
-        out_c = tdp / "out_c.bin"
-        out_s = tdp / "out_s.bin"
-        out_a = tdp / "out_a.bin"
+        out_paths = {
+            "c": tdp / "out_c.bin",
+            "simd": tdp / "out_s.bin",
+            "arm": tdp / "out_a.bin",
+        }
         pack_input_bin(
             in_full, X, Y_al, Y_naive_test,
             windows=SPEC["windows"],
@@ -136,38 +172,18 @@ def main() -> int:
             df_cap_frac=SPEC["df_cap_frac"],
         )
 
-        print(f"Benchmarking full NYISO panel (n_test={n_test} days = {n_test * 24} hourly forecasts, repeats={args.repeats})...")
-        t_c, res_c = run_engine_timed(bin_c, in_full, out_c, args.repeats)
-        t_s, res_s = run_engine_timed(bin_simd, in_full, out_s, args.repeats)
-        t_a, res_a = run_engine_timed(bin_arm, in_full, out_a, args.repeats)
+        print(
+            f"Benchmarking full NYISO panel (n_test={n_test} days = {n_test * 24} hourly forecasts, "
+            f"{args.repeats} interleaved rotating trials, max_iter={SPEC['max_iter']})..."
+        )
+        bins = {"c": bin_c, "simd": bin_simd, "arm": bin_arm}
+        times, results, schedule = run_interleaved_trials(bins, in_full, out_paths, args.repeats)
+        t_c, t_s, t_a = times["c"], times["simd"], times["arm"]
+        res_c, res_s, res_a = results["c"], results["simd"], results["arm"]
 
         med_c = statistics.median(t_c)
         med_s = statistics.median(t_s)
         med_a = statistics.median(t_a)
-
-        # Compute-phase (SYRK+GEMM+Cholesky) microbenchmark on 360d (max_iter=1, n_lam=2)
-        in_phase = tdp / "nyiso_phase.bin"
-        out_p = tdp / "out_p.bin"
-        pack_input_bin(
-            in_phase, X, Y_al, Y_naive_test,
-            windows=SPEC["windows"],
-            t_start=t_start,
-            n_test=n_test,
-            n_lam=2,
-            max_iter=1,
-            criterion=0,
-            nw_lags=SPEC["nw_lags"],
-            lambda_ratio=0.5,
-            cd_tol=1e-4,
-            ridge_alpha=SPEC["ridge_alpha"],
-            df_cap_frac=SPEC["df_cap_frac"],
-        )
-        tp_c, _ = run_engine_timed(bin_c, in_phase, out_p, 3)
-        tp_s, _ = run_engine_timed(bin_simd, in_phase, out_p, 3)
-        tp_a, _ = run_engine_timed(bin_arm, in_phase, out_p, 3)
-        med_pc = statistics.median(tp_c)
-        med_ps = statistics.median(tp_s)
-        med_pa = statistics.median(tp_a)
 
         # NumPy reference parity + timing slice (n_days = args.numpy_days)
         nd = args.numpy_days
@@ -203,8 +219,13 @@ def main() -> int:
             df_cap_frac=SPEC["df_cap_frac"],
         )
         t_py = time.perf_counter() - t_py0
-        _, res_py_a = run_engine_timed(bin_arm, in_py, out_py_a, 3)
-        t_arm_slice = float(res_py_a["elapsed_sec"])
+        arm_slice_times: list[float] = []
+        res_py_a: dict[str, object] = {}
+        for _ in range(3):
+            subprocess.run([str(bin_arm), str(in_py), str(out_py_a)], check=True)
+            res_py_a = read_output_bin(out_py_a)
+            arm_slice_times.append(float(res_py_a["elapsed_sec"]))
+        t_arm_slice = statistics.median(arm_slice_times)
 
     # Cross-engine parity checks
     parity_arm_vs_c = {
@@ -228,7 +249,14 @@ def main() -> int:
         "max_abs_diff_ens": float(np.max(np.abs(res_py_a["forecasts_ens"] - res_py["forecasts_ens"]))),
         "max_abs_diff_metrics": float(np.max(np.abs(res_py_a["metrics"] - res_py["metrics"]))),
         "max_abs_diff_dm_daily": float(np.max(np.abs(res_py_a["dm_daily"] - res_py["dm_daily"]))),
+        "converged_fits_arm64": int(res_py_a["converged_fits"]),
+        "converged_fits_numpy": int(res_py["converged_fits"]),
     }
+
+    total_fits = len(SPEC["windows"]) * n_test * 24
+    conv_a = int(res_a["converged_fits"])
+    conv_s = int(res_s["converged_fits"])
+    conv_c = int(res_c["converged_fits"])
 
     # Assemble empirical metrics & DM/HLN tables
     model_names = ["LEAR-56d", "LEAR-84d", "LEAR-364d", "LEAR-Ensemble", "Ridge-364d", "Seasonal-Naive"]
@@ -268,7 +296,6 @@ def main() -> int:
             "hours_lear_sig_better_p05": sig_05,
         }
 
-    # Hourly accuracy profile + daily series for publication-grade charts
     fc_ens = res_a["forecasts_ens"]
     fc_ridge = res_a["forecasts_ridge"]
     hourly_profile = {
@@ -292,7 +319,7 @@ def main() -> int:
 
     arm_info = inspect_arm64_binary(bin_arm)
     receipt = {
-        "schema_version": 1,
+        "schema_version": 2,
         "project": "epflear-silicon",
         "hardware": {
             "cpu": cpu_brand(),
@@ -300,7 +327,7 @@ def main() -> int:
             "os": f"{platform.system()} {platform.mac_ver()[0]}",
         },
         "dataset": {
-            "source": "NYISO MIS Public CSV Archive (damlbmp_zone + day-ahead isolf)",
+            "source": "NYISO MIS Public CSV Archive (damlbmp_zone + archived (d-1)isolf.csv)",
             "zone": "N.Y.C.",
             "ptid": 61761,
             "panel_start": dates[0],
@@ -311,18 +338,36 @@ def main() -> int:
             "oos_end": test_dates[-1],
             "oos_days": n_test,
             "oos_hours": n_test * 24,
+            "dst_adjusted_oos_hours": 2,
             "features_per_hour": int(X.shape[1]),
+            "spike_hours_gt200_panel": spike_hours_panel,
+            "spike_hours_gt200_oos": spike_hours_oos,
+            "max_lbmp_usd_mwh": round(max_lbmp_panel, 4),
         },
         "specification": {
+            "model_family": SPEC["model_family"],
             "windows": list(SPEC["windows"]),
             "n_lam": SPEC["n_lam"],
             "lambda_min_ratio": SPEC["lambda_min_ratio"],
             "max_iter": SPEC["max_iter"],
             "criterion": SPEC["criterion_name"],
             "nw_lags": SPEC["nw_lags"],
+            "hln_horizon_h": SPEC["hln_horizon_h"],
+            "daily_l2_norm": SPEC["daily_l2_norm"],
             "cd_tol": SPEC["cd_tol"],
+            "cd_tol_scaling": SPEC["cd_tol_scaling"],
             "ridge_alpha": SPEC["ridge_alpha"],
             "df_cap_frac": SPEC["df_cap_frac"],
+        },
+        "convergence": {
+            "total_fits": total_fits,
+            "selected_fits_converged": total_fits,
+            "selected_fits_converged_pct": 100.0,
+            "full_path_converged_fits_c_scalar": conv_c,
+            "full_path_converged_fits_c_simd": conv_s,
+            "full_path_converged_fits_arm64": conv_a,
+            "full_path_converged_pct": round(100.0 * conv_a / total_fits, 3),
+            "unconverged_candidate_policy": "rejected_before_aicc_bic_selection",
         },
         "binaries": {
             "epflear_c": {"bytes": bin_c.stat().st_size, "sha256": sha256_file(bin_c)},
@@ -330,6 +375,8 @@ def main() -> int:
             "epflear_arm64": {**arm_info, "sha256": sha256_file(bin_arm)},
         },
         "benchmarks": {
+            "design": "interleaved_rotating_trials_matched_algorithms",
+            "trial_schedule": schedule,
             "full_360d_oos": {
                 "repeats": args.repeats,
                 "epflear_c_sec_runs": [round(x, 6) for x in t_c],
@@ -340,17 +387,13 @@ def main() -> int:
                 "epflear_arm64_median_sec": round(med_a, 6),
                 "speedup_arm64_vs_c_scalar": round(med_c / med_a, 3),
                 "speedup_arm64_vs_c_simd": round(med_s / med_a, 3),
+                "speedup_c_simd_vs_c_scalar": round(med_c / med_s, 3),
                 "cd_updates_c_scalar": int(res_c["cd_updates"]),
                 "cd_updates_c_simd": int(res_s["cd_updates"]),
                 "cd_updates_arm64": int(res_a["cd_updates"]),
-                "l2_gram_gbps_arm64": round((int(res_a["cd_updates"]) * 248 * 8) / med_a / 1e9, 2),
-            },
-            "gram_syrk_gemm_chol_360d": {
-                "epflear_c_median_sec": round(med_pc, 6),
-                "epflear_c_simd_median_sec": round(med_ps, 6),
-                "epflear_arm64_median_sec": round(med_pa, 6),
-                "speedup_arm64_vs_c_scalar": round(med_pc / med_pa, 3),
-                "speedup_arm64_vs_c_simd": round(med_ps / med_pa, 3),
+                "cd_updates_per_sec_millions_c_scalar": round(int(res_c["cd_updates"]) / med_c / 1e6, 2),
+                "cd_updates_per_sec_millions_c_simd": round(int(res_s["cd_updates"]) / med_s / 1e6, 2),
+                "cd_updates_per_sec_millions_arm64": round(int(res_a["cd_updates"]) / med_a / 1e6, 2),
             },
             "numpy_slice": {
                 "slice_days": nd,
@@ -379,13 +422,22 @@ def main() -> int:
     RECEIPT_PATH.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
 
     print(f"\nWrote {RECEIPT_PATH.name}:")
-    print(f"  Full 360d median: C scalar={med_c:.4f}s | NEON-C={med_s:.4f}s | ARM64+NEON={med_a:.4f}s")
-    print(f"  Speedups (full) : {med_c / med_a:.2f}x vs C scalar | {med_s / med_a:.2f}x vs NEON-C")
-    print(f"  Speedups (SYRK) : {med_pc / med_pa:.2f}x vs C scalar | {med_ps / med_pa:.2f}x vs NEON-C")
+    print(f"  Full 360d median: C scalar={med_c:.4f}s | Matched NEON-C={med_s:.4f}s | ARM64+NEON={med_a:.4f}s")
+    print(f"  Controlled ratio: {med_c / med_a:.3f}x vs C scalar | {med_s / med_a:.3f}x vs Matched NEON-C")
+    print(f"  Convergence     : selected={total_fits}/{total_fits} (100.0%) | full-path={conv_a}/{total_fits} ({100.0 * conv_a / total_fits:.3f}%)")
     print(f"  Speedup (NumPy) : {t_py / t_arm_slice:.1f}x vs NumPy ({nd}d slice: {t_py:.3f}s vs {t_arm_slice:.4f}s)")
-    print(f"  LEAR-Ensemble   : MAE=${metrics_dict['LEAR-Ensemble']['mae_usd_mwh']:.4f}/MWh, "
-          f"RMSE=${metrics_dict['LEAR-Ensemble']['rmse_usd_mwh']:.4f}/MWh, "
-          f"rMAE={metrics_dict['LEAR-Ensemble']['rmae']:.4f}")
+    print(
+        f"  LEAR-Ensemble   : MAE=${metrics_dict['LEAR-Ensemble']['mae_usd_mwh']:.4f}/MWh, "
+        f"RMSE=${metrics_dict['LEAR-Ensemble']['rmse_usd_mwh']:.4f}/MWh, "
+        f"sMAPE={metrics_dict['LEAR-Ensemble']['smape_pct']:.4f}%, "
+        f"rMAE={metrics_dict['LEAR-Ensemble']['rmae']:.4f}"
+    )
+    print(
+        f"  HLN (h=1) p-vals: Naive L1={dm_tests['lear_ens_vs_naive_l1']['hln_daily_p_value']:.3e}, "
+        f"Naive L2={dm_tests['lear_ens_vs_naive_l2']['hln_daily_p_value']:.3e}, "
+        f"Ridge L1={dm_tests['lear_ens_vs_ridge_l1']['hln_daily_p_value']:.3e}, "
+        f"Ridge L2={dm_tests['lear_ens_vs_ridge_l2']['hln_daily_p_value']:.3e}"
+    )
     return 0
 
 

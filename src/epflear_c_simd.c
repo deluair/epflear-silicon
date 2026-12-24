@@ -2,9 +2,12 @@
 #include <arm_neon.h>
 
 /*
- * Fair NEON-C baseline (-O3 -mcpu=native with <arm_neon.h>).
- * Same algorithm, covariance-update active-set Lasso path, Cholesky Ridge benchmark,
- * buffer pre-touch, and CNTVCT_EL0 timer boundaries as epflear_c and epflear_arm64.
+ * Fair, fully algorithm-matched NEON-C baseline (-O3 -mcpu=native with <arm_neon.h>).
+ * Implements the EXACT same microkernels and algorithmic blocking as epflear_arm64:
+ *   - 4x4 register-blocked NEON SYRK & GEMM (16 FP64 NEON accumulators)
+ *   - Active-submatrix G_act + 128-byte cache-line Rank-8 delayed-flush active-set CD
+ *   - Identical Cholesky Ridge, dimensionless sigma_y-scaled convergence gate,
+ *     HLN (h=1) & Euclidean daily L2 DM tests, buffer pre-touch, and CNTVCT_EL0 timing.
  */
 
 static inline double soft_thresh(double z, double lam) {
@@ -16,32 +19,333 @@ static inline double soft_thresh(double z, double lam) {
 static inline double neon_dot(const double * __restrict a, const double * __restrict b, uint32_t n_pad) {
     float64x2_t acc0 = vdupq_n_f64(0.0);
     float64x2_t acc1 = vdupq_n_f64(0.0);
+    float64x2_t acc2 = vdupq_n_f64(0.0);
+    float64x2_t acc3 = vdupq_n_f64(0.0);
     uint32_t k = 0;
-    for (; k + 4U <= n_pad; k += 4U) {
-        acc0 = vfmaq_f64(acc0, vld1q_f64(a + k), vld1q_f64(b + k));
+    for (; k + 8U <= n_pad; k += 8U) {
+        acc0 = vfmaq_f64(acc0, vld1q_f64(a + k),      vld1q_f64(b + k));
         acc1 = vfmaq_f64(acc1, vld1q_f64(a + k + 2U), vld1q_f64(b + k + 2U));
+        acc2 = vfmaq_f64(acc2, vld1q_f64(a + k + 4U), vld1q_f64(b + k + 4U));
+        acc3 = vfmaq_f64(acc3, vld1q_f64(a + k + 6U), vld1q_f64(b + k + 6U));
     }
     for (; k < n_pad; k += 2U) {
         acc0 = vfmaq_f64(acc0, vld1q_f64(a + k), vld1q_f64(b + k));
     }
-    return vaddvq_f64(vaddq_f64(acc0, acc1));
+    return vaddvq_f64(vaddq_f64(vaddq_f64(acc0, acc1), vaddq_f64(acc2, acc3)));
 }
 
-static inline void neon_axpy_sub(double * __restrict r, const double * __restrict g, double diff, uint32_t p_pad) {
-    float64x2_t vd = vdupq_n_f64(diff);
-    for (uint32_t i = 0; i < p_pad; i += 8U) {
-        float64x2_t r0 = vld1q_f64(r + i);
-        float64x2_t r1 = vld1q_f64(r + i + 2U);
-        float64x2_t r2 = vld1q_f64(r + i + 4U);
-        float64x2_t r3 = vld1q_f64(r + i + 6U);
-        r0 = vfmsq_f64(r0, vd, vld1q_f64(g + i));
-        r1 = vfmsq_f64(r1, vd, vld1q_f64(g + i + 2U));
-        r2 = vfmsq_f64(r2, vd, vld1q_f64(g + i + 4U));
-        r3 = vfmsq_f64(r3, vd, vld1q_f64(g + i + 6U));
-        vst1q_f64(r + i, r0);
-        vst1q_f64(r + i + 2U, r1);
-        vst1q_f64(r + i + 4U, r2);
-        vst1q_f64(r + i + 6U, r3);
+static void neon_syrk_4x4(
+    const double * __restrict Xs,
+    double * __restrict G,
+    uint32_t P_pad,
+    uint32_t W_pad,
+    double inv_W
+) {
+    float64x2_t vinv = vdupq_n_f64(inv_W);
+    for (uint32_t i = 0; i < P_pad; i += 4U) {
+        const double *a0 = Xs + (size_t)(i + 0U) * W_pad;
+        const double *a1 = Xs + (size_t)(i + 1U) * W_pad;
+        const double *a2 = Xs + (size_t)(i + 2U) * W_pad;
+        const double *a3 = Xs + (size_t)(i + 3U) * W_pad;
+        for (uint32_t j = i; j < P_pad; j += 4U) {
+            const double *b0 = Xs + (size_t)(j + 0U) * W_pad;
+            const double *b1 = Xs + (size_t)(j + 1U) * W_pad;
+            const double *b2 = Xs + (size_t)(j + 2U) * W_pad;
+            const double *b3 = Xs + (size_t)(j + 3U) * W_pad;
+            float64x2_t c00 = vdupq_n_f64(0.0), c01 = vdupq_n_f64(0.0), c02 = vdupq_n_f64(0.0), c03 = vdupq_n_f64(0.0);
+            float64x2_t c10 = vdupq_n_f64(0.0), c11 = vdupq_n_f64(0.0), c12 = vdupq_n_f64(0.0), c13 = vdupq_n_f64(0.0);
+            float64x2_t c20 = vdupq_n_f64(0.0), c21 = vdupq_n_f64(0.0), c22 = vdupq_n_f64(0.0), c23 = vdupq_n_f64(0.0);
+            float64x2_t c30 = vdupq_n_f64(0.0), c31 = vdupq_n_f64(0.0), c32 = vdupq_n_f64(0.0), c33 = vdupq_n_f64(0.0);
+            for (uint32_t k = 0; k < W_pad; k += 2U) {
+                float64x2_t va0 = vld1q_f64(a0 + k), va1 = vld1q_f64(a1 + k);
+                float64x2_t va2 = vld1q_f64(a2 + k), va3 = vld1q_f64(a3 + k);
+                float64x2_t vb0 = vld1q_f64(b0 + k), vb1 = vld1q_f64(b1 + k);
+                float64x2_t vb2 = vld1q_f64(b2 + k), vb3 = vld1q_f64(b3 + k);
+                c00 = vfmaq_f64(c00, va0, vb0); c01 = vfmaq_f64(c01, va0, vb1);
+                c02 = vfmaq_f64(c02, va0, vb2); c03 = vfmaq_f64(c03, va0, vb3);
+                c10 = vfmaq_f64(c10, va1, vb0); c11 = vfmaq_f64(c11, va1, vb1);
+                c12 = vfmaq_f64(c12, va1, vb2); c13 = vfmaq_f64(c13, va1, vb3);
+                c20 = vfmaq_f64(c20, va2, vb0); c21 = vfmaq_f64(c21, va2, vb1);
+                c22 = vfmaq_f64(c22, va2, vb2); c23 = vfmaq_f64(c23, va2, vb3);
+                c30 = vfmaq_f64(c30, va3, vb0); c31 = vfmaq_f64(c31, va3, vb1);
+                c32 = vfmaq_f64(c32, va3, vb2); c33 = vfmaq_f64(c33, va3, vb3);
+            }
+            float64x2_t r0a = vmulq_f64(vpaddq_f64(c00, c01), vinv);
+            float64x2_t r0b = vmulq_f64(vpaddq_f64(c02, c03), vinv);
+            float64x2_t r1a = vmulq_f64(vpaddq_f64(c10, c11), vinv);
+            float64x2_t r1b = vmulq_f64(vpaddq_f64(c12, c13), vinv);
+            float64x2_t r2a = vmulq_f64(vpaddq_f64(c20, c21), vinv);
+            float64x2_t r2b = vmulq_f64(vpaddq_f64(c22, c23), vinv);
+            float64x2_t r3a = vmulq_f64(vpaddq_f64(c30, c31), vinv);
+            float64x2_t r3b = vmulq_f64(vpaddq_f64(c32, c33), vinv);
+
+            vst1q_f64(G + (size_t)(i + 0U) * P_pad + j,      r0a);
+            vst1q_f64(G + (size_t)(i + 0U) * P_pad + j + 2U, r0b);
+            vst1q_f64(G + (size_t)(i + 1U) * P_pad + j,      r1a);
+            vst1q_f64(G + (size_t)(i + 1U) * P_pad + j + 2U, r1b);
+            vst1q_f64(G + (size_t)(i + 2U) * P_pad + j,      r2a);
+            vst1q_f64(G + (size_t)(i + 2U) * P_pad + j + 2U, r2b);
+            vst1q_f64(G + (size_t)(i + 3U) * P_pad + j,      r3a);
+            vst1q_f64(G + (size_t)(i + 3U) * P_pad + j + 2U, r3b);
+
+            if (j > i) {
+                vst1q_f64(G + (size_t)(j + 0U) * P_pad + i,      vtrn1q_f64(r0a, r1a));
+                vst1q_f64(G + (size_t)(j + 0U) * P_pad + i + 2U, vtrn1q_f64(r2a, r3a));
+                vst1q_f64(G + (size_t)(j + 1U) * P_pad + i,      vtrn2q_f64(r0a, r1a));
+                vst1q_f64(G + (size_t)(j + 1U) * P_pad + i + 2U, vtrn2q_f64(r2a, r3a));
+                vst1q_f64(G + (size_t)(j + 2U) * P_pad + i,      vtrn1q_f64(r0b, r1b));
+                vst1q_f64(G + (size_t)(j + 2U) * P_pad + i + 2U, vtrn1q_f64(r2b, r3b));
+                vst1q_f64(G + (size_t)(j + 3U) * P_pad + i,      vtrn2q_f64(r0b, r1b));
+                vst1q_f64(G + (size_t)(j + 3U) * P_pad + i + 2U, vtrn2q_f64(r2b, r3b));
+            }
+        }
+    }
+}
+
+static void neon_gemm_4x4(
+    const double * __restrict Yc,
+    const double * __restrict Xs,
+    double * __restrict C,
+    uint32_t P_pad,
+    uint32_t W_pad,
+    double inv_W
+) {
+    float64x2_t vinv = vdupq_n_f64(inv_W);
+    for (uint32_t h = 0; h < EPFL_HOURS; h += 4U) {
+        const double *a0 = Yc + (size_t)(h + 0U) * W_pad;
+        const double *a1 = Yc + (size_t)(h + 1U) * W_pad;
+        const double *a2 = Yc + (size_t)(h + 2U) * W_pad;
+        const double *a3 = Yc + (size_t)(h + 3U) * W_pad;
+        for (uint32_t j = 0; j < P_pad; j += 4U) {
+            const double *b0 = Xs + (size_t)(j + 0U) * W_pad;
+            const double *b1 = Xs + (size_t)(j + 1U) * W_pad;
+            const double *b2 = Xs + (size_t)(j + 2U) * W_pad;
+            const double *b3 = Xs + (size_t)(j + 3U) * W_pad;
+            float64x2_t c00 = vdupq_n_f64(0.0), c01 = vdupq_n_f64(0.0), c02 = vdupq_n_f64(0.0), c03 = vdupq_n_f64(0.0);
+            float64x2_t c10 = vdupq_n_f64(0.0), c11 = vdupq_n_f64(0.0), c12 = vdupq_n_f64(0.0), c13 = vdupq_n_f64(0.0);
+            float64x2_t c20 = vdupq_n_f64(0.0), c21 = vdupq_n_f64(0.0), c22 = vdupq_n_f64(0.0), c23 = vdupq_n_f64(0.0);
+            float64x2_t c30 = vdupq_n_f64(0.0), c31 = vdupq_n_f64(0.0), c32 = vdupq_n_f64(0.0), c33 = vdupq_n_f64(0.0);
+            for (uint32_t k = 0; k < W_pad; k += 2U) {
+                float64x2_t va0 = vld1q_f64(a0 + k), va1 = vld1q_f64(a1 + k);
+                float64x2_t va2 = vld1q_f64(a2 + k), va3 = vld1q_f64(a3 + k);
+                float64x2_t vb0 = vld1q_f64(b0 + k), vb1 = vld1q_f64(b1 + k);
+                float64x2_t vb2 = vld1q_f64(b2 + k), vb3 = vld1q_f64(b3 + k);
+                c00 = vfmaq_f64(c00, va0, vb0); c01 = vfmaq_f64(c01, va0, vb1);
+                c02 = vfmaq_f64(c02, va0, vb2); c03 = vfmaq_f64(c03, va0, vb3);
+                c10 = vfmaq_f64(c10, va1, vb0); c11 = vfmaq_f64(c11, va1, vb1);
+                c12 = vfmaq_f64(c12, va1, vb2); c13 = vfmaq_f64(c13, va1, vb3);
+                c20 = vfmaq_f64(c20, va2, vb0); c21 = vfmaq_f64(c21, va2, vb1);
+                c22 = vfmaq_f64(c22, va2, vb2); c23 = vfmaq_f64(c23, va2, vb3);
+                c30 = vfmaq_f64(c30, va3, vb0); c31 = vfmaq_f64(c31, va3, vb1);
+                c32 = vfmaq_f64(c32, va3, vb2); c33 = vfmaq_f64(c33, va3, vb3);
+            }
+            vst1q_f64(C + (size_t)(h + 0U) * P_pad + j,      vmulq_f64(vpaddq_f64(c00, c01), vinv));
+            vst1q_f64(C + (size_t)(h + 0U) * P_pad + j + 2U, vmulq_f64(vpaddq_f64(c02, c03), vinv));
+            vst1q_f64(C + (size_t)(h + 1U) * P_pad + j,      vmulq_f64(vpaddq_f64(c10, c11), vinv));
+            vst1q_f64(C + (size_t)(h + 1U) * P_pad + j + 2U, vmulq_f64(vpaddq_f64(c12, c13), vinv));
+            vst1q_f64(C + (size_t)(h + 2U) * P_pad + j,      vmulq_f64(vpaddq_f64(c20, c21), vinv));
+            vst1q_f64(C + (size_t)(h + 2U) * P_pad + j + 2U, vmulq_f64(vpaddq_f64(c22, c23), vinv));
+            vst1q_f64(C + (size_t)(h + 3U) * P_pad + j,      vmulq_f64(vpaddq_f64(c30, c31), vinv));
+            vst1q_f64(C + (size_t)(h + 3U) * P_pad + j + 2U, vmulq_f64(vpaddq_f64(c32, c33), vinv));
+        }
+    }
+}
+
+static inline void neon_flush_4(
+    double * __restrict r,
+    const double *g0,
+    const double *g1,
+    const double *g2,
+    const double *g3,
+    double d0s,
+    double d1s,
+    double d2s,
+    double d3s,
+    uint32_t n_pad
+) {
+    float64x2_t d0 = vdupq_n_f64(d0s);
+    float64x2_t d1 = vdupq_n_f64(d1s);
+    float64x2_t d2 = vdupq_n_f64(d2s);
+    float64x2_t d3 = vdupq_n_f64(d3s);
+    uint32_t i = 0;
+    for (; i + 16U <= n_pad; i += 16U) {
+        float64x2_t r0 = vld1q_f64(r + i),       r1 = vld1q_f64(r + i + 2U);
+        float64x2_t r2 = vld1q_f64(r + i + 4U),  r3 = vld1q_f64(r + i + 6U);
+        float64x2_t r4 = vld1q_f64(r + i + 8U),  r5 = vld1q_f64(r + i + 10U);
+        float64x2_t r6 = vld1q_f64(r + i + 12U), r7 = vld1q_f64(r + i + 14U);
+        r0 = vfmsq_f64(r0, d0, vld1q_f64(g0 + i));       r1 = vfmsq_f64(r1, d0, vld1q_f64(g0 + i + 2U));
+        r2 = vfmsq_f64(r2, d0, vld1q_f64(g0 + i + 4U));  r3 = vfmsq_f64(r3, d0, vld1q_f64(g0 + i + 6U));
+        r4 = vfmsq_f64(r4, d0, vld1q_f64(g0 + i + 8U));  r5 = vfmsq_f64(r5, d0, vld1q_f64(g0 + i + 10U));
+        r6 = vfmsq_f64(r6, d0, vld1q_f64(g0 + i + 12U)); r7 = vfmsq_f64(r7, d0, vld1q_f64(g0 + i + 14U));
+
+        r0 = vfmsq_f64(r0, d1, vld1q_f64(g1 + i));       r1 = vfmsq_f64(r1, d1, vld1q_f64(g1 + i + 2U));
+        r2 = vfmsq_f64(r2, d1, vld1q_f64(g1 + i + 4U));  r3 = vfmsq_f64(r3, d1, vld1q_f64(g1 + i + 6U));
+        r4 = vfmsq_f64(r4, d1, vld1q_f64(g1 + i + 8U));  r5 = vfmsq_f64(r5, d1, vld1q_f64(g1 + i + 10U));
+        r6 = vfmsq_f64(r6, d1, vld1q_f64(g1 + i + 12U)); r7 = vfmsq_f64(r7, d1, vld1q_f64(g1 + i + 14U));
+
+        r0 = vfmsq_f64(r0, d2, vld1q_f64(g2 + i));       r1 = vfmsq_f64(r1, d2, vld1q_f64(g2 + i + 2U));
+        r2 = vfmsq_f64(r2, d2, vld1q_f64(g2 + i + 4U));  r3 = vfmsq_f64(r3, d2, vld1q_f64(g2 + i + 6U));
+        r4 = vfmsq_f64(r4, d2, vld1q_f64(g2 + i + 8U));  r5 = vfmsq_f64(r5, d2, vld1q_f64(g2 + i + 10U));
+        r6 = vfmsq_f64(r6, d2, vld1q_f64(g2 + i + 12U)); r7 = vfmsq_f64(r7, d2, vld1q_f64(g2 + i + 14U));
+
+        r0 = vfmsq_f64(r0, d3, vld1q_f64(g3 + i));       r1 = vfmsq_f64(r1, d3, vld1q_f64(g3 + i + 2U));
+        r2 = vfmsq_f64(r2, d3, vld1q_f64(g3 + i + 4U));  r3 = vfmsq_f64(r3, d3, vld1q_f64(g3 + i + 6U));
+        r4 = vfmsq_f64(r4, d3, vld1q_f64(g3 + i + 8U));  r5 = vfmsq_f64(r5, d3, vld1q_f64(g3 + i + 10U));
+        r6 = vfmsq_f64(r6, d3, vld1q_f64(g3 + i + 12U)); r7 = vfmsq_f64(r7, d3, vld1q_f64(g3 + i + 14U));
+
+        vst1q_f64(r + i,       r0); vst1q_f64(r + i + 2U,  r1);
+        vst1q_f64(r + i + 4U,  r2); vst1q_f64(r + i + 6U,  r3);
+        vst1q_f64(r + i + 8U,  r4); vst1q_f64(r + i + 10U, r5);
+        vst1q_f64(r + i + 12U, r6); vst1q_f64(r + i + 14U, r7);
+    }
+    if (i + 8U <= n_pad) {
+        float64x2_t r0 = vld1q_f64(r + i),      r1 = vld1q_f64(r + i + 2U);
+        float64x2_t r2 = vld1q_f64(r + i + 4U), r3 = vld1q_f64(r + i + 6U);
+        r0 = vfmsq_f64(r0, d0, vld1q_f64(g0 + i)); r1 = vfmsq_f64(r1, d0, vld1q_f64(g0 + i + 2U));
+        r2 = vfmsq_f64(r2, d0, vld1q_f64(g0 + i + 4U)); r3 = vfmsq_f64(r3, d0, vld1q_f64(g0 + i + 6U));
+        r0 = vfmsq_f64(r0, d1, vld1q_f64(g1 + i)); r1 = vfmsq_f64(r1, d1, vld1q_f64(g1 + i + 2U));
+        r2 = vfmsq_f64(r2, d1, vld1q_f64(g1 + i + 4U)); r3 = vfmsq_f64(r3, d1, vld1q_f64(g1 + i + 6U));
+        r0 = vfmsq_f64(r0, d2, vld1q_f64(g2 + i)); r1 = vfmsq_f64(r1, d2, vld1q_f64(g2 + i + 2U));
+        r2 = vfmsq_f64(r2, d2, vld1q_f64(g2 + i + 4U)); r3 = vfmsq_f64(r3, d2, vld1q_f64(g2 + i + 6U));
+        r0 = vfmsq_f64(r0, d3, vld1q_f64(g3 + i)); r1 = vfmsq_f64(r1, d3, vld1q_f64(g3 + i + 2U));
+        r2 = vfmsq_f64(r2, d3, vld1q_f64(g3 + i + 4U)); r3 = vfmsq_f64(r3, d3, vld1q_f64(g3 + i + 6U));
+        vst1q_f64(r + i, r0); vst1q_f64(r + i + 2U, r1);
+        vst1q_f64(r + i + 4U, r2); vst1q_f64(r + i + 6U, r3);
+    }
+}
+
+static inline void neon_flush_8(
+    double * __restrict r,
+    const double * const *g,
+    const double *d,
+    uint32_t n_pad
+) {
+    float64x2_t d0 = vdupq_n_f64(d[0]), d1 = vdupq_n_f64(d[1]);
+    float64x2_t d2 = vdupq_n_f64(d[2]), d3 = vdupq_n_f64(d[3]);
+    float64x2_t d4 = vdupq_n_f64(d[4]), d5 = vdupq_n_f64(d[5]);
+    float64x2_t d6 = vdupq_n_f64(d[6]), d7 = vdupq_n_f64(d[7]);
+    const double *g0 = g[0], *g1 = g[1], *g2 = g[2], *g3 = g[3];
+    const double *g4 = g[4], *g5 = g[5], *g6 = g[6], *g7 = g[7];
+    uint32_t i = 0;
+    for (; i + 16U <= n_pad; i += 16U) {
+        float64x2_t r0 = vld1q_f64(r + i),       r1 = vld1q_f64(r + i + 2U);
+        float64x2_t r2 = vld1q_f64(r + i + 4U),  r3 = vld1q_f64(r + i + 6U);
+        float64x2_t r4 = vld1q_f64(r + i + 8U),  r5 = vld1q_f64(r + i + 10U);
+        float64x2_t r6 = vld1q_f64(r + i + 12U), r7 = vld1q_f64(r + i + 14U);
+
+        r0 = vfmsq_f64(r0, d0, vld1q_f64(g0 + i));       r1 = vfmsq_f64(r1, d0, vld1q_f64(g0 + i + 2U));
+        r2 = vfmsq_f64(r2, d0, vld1q_f64(g0 + i + 4U));  r3 = vfmsq_f64(r3, d0, vld1q_f64(g0 + i + 6U));
+        r4 = vfmsq_f64(r4, d0, vld1q_f64(g0 + i + 8U));  r5 = vfmsq_f64(r5, d0, vld1q_f64(g0 + i + 10U));
+        r6 = vfmsq_f64(r6, d0, vld1q_f64(g0 + i + 12U)); r7 = vfmsq_f64(r7, d0, vld1q_f64(g0 + i + 14U));
+
+        r0 = vfmsq_f64(r0, d1, vld1q_f64(g1 + i));       r1 = vfmsq_f64(r1, d1, vld1q_f64(g1 + i + 2U));
+        r2 = vfmsq_f64(r2, d1, vld1q_f64(g1 + i + 4U));  r3 = vfmsq_f64(r3, d1, vld1q_f64(g1 + i + 6U));
+        r4 = vfmsq_f64(r4, d1, vld1q_f64(g1 + i + 8U));  r5 = vfmsq_f64(r5, d1, vld1q_f64(g1 + i + 10U));
+        r6 = vfmsq_f64(r6, d1, vld1q_f64(g1 + i + 12U)); r7 = vfmsq_f64(r7, d1, vld1q_f64(g1 + i + 14U));
+
+        r0 = vfmsq_f64(r0, d2, vld1q_f64(g2 + i));       r1 = vfmsq_f64(r1, d2, vld1q_f64(g2 + i + 2U));
+        r2 = vfmsq_f64(r2, d2, vld1q_f64(g2 + i + 4U));  r3 = vfmsq_f64(r3, d2, vld1q_f64(g2 + i + 6U));
+        r4 = vfmsq_f64(r4, d2, vld1q_f64(g2 + i + 8U));  r5 = vfmsq_f64(r5, d2, vld1q_f64(g2 + i + 10U));
+        r6 = vfmsq_f64(r6, d2, vld1q_f64(g2 + i + 12U)); r7 = vfmsq_f64(r7, d2, vld1q_f64(g2 + i + 14U));
+
+        r0 = vfmsq_f64(r0, d3, vld1q_f64(g3 + i));       r1 = vfmsq_f64(r1, d3, vld1q_f64(g3 + i + 2U));
+        r2 = vfmsq_f64(r2, d3, vld1q_f64(g3 + i + 4U));  r3 = vfmsq_f64(r3, d3, vld1q_f64(g3 + i + 6U));
+        r4 = vfmsq_f64(r4, d3, vld1q_f64(g3 + i + 8U));  r5 = vfmsq_f64(r5, d3, vld1q_f64(g3 + i + 10U));
+        r6 = vfmsq_f64(r6, d3, vld1q_f64(g3 + i + 12U)); r7 = vfmsq_f64(r7, d3, vld1q_f64(g3 + i + 14U));
+
+        r0 = vfmsq_f64(r0, d4, vld1q_f64(g4 + i));       r1 = vfmsq_f64(r1, d4, vld1q_f64(g4 + i + 2U));
+        r2 = vfmsq_f64(r2, d4, vld1q_f64(g4 + i + 4U));  r3 = vfmsq_f64(r3, d4, vld1q_f64(g4 + i + 6U));
+        r4 = vfmsq_f64(r4, d4, vld1q_f64(g4 + i + 8U));  r5 = vfmsq_f64(r5, d4, vld1q_f64(g4 + i + 10U));
+        r6 = vfmsq_f64(r6, d4, vld1q_f64(g4 + i + 12U)); r7 = vfmsq_f64(r7, d4, vld1q_f64(g4 + i + 14U));
+
+        r0 = vfmsq_f64(r0, d5, vld1q_f64(g5 + i));       r1 = vfmsq_f64(r1, d5, vld1q_f64(g5 + i + 2U));
+        r2 = vfmsq_f64(r2, d5, vld1q_f64(g5 + i + 4U));  r3 = vfmsq_f64(r3, d5, vld1q_f64(g5 + i + 6U));
+        r4 = vfmsq_f64(r4, d5, vld1q_f64(g5 + i + 8U));  r5 = vfmsq_f64(r5, d5, vld1q_f64(g5 + i + 10U));
+        r6 = vfmsq_f64(r6, d5, vld1q_f64(g5 + i + 12U)); r7 = vfmsq_f64(r7, d5, vld1q_f64(g5 + i + 14U));
+
+        r0 = vfmsq_f64(r0, d6, vld1q_f64(g6 + i));       r1 = vfmsq_f64(r1, d6, vld1q_f64(g6 + i + 2U));
+        r2 = vfmsq_f64(r2, d6, vld1q_f64(g6 + i + 4U));  r3 = vfmsq_f64(r3, d6, vld1q_f64(g6 + i + 6U));
+        r4 = vfmsq_f64(r4, d6, vld1q_f64(g6 + i + 8U));  r5 = vfmsq_f64(r5, d6, vld1q_f64(g6 + i + 10U));
+        r6 = vfmsq_f64(r6, d6, vld1q_f64(g6 + i + 12U)); r7 = vfmsq_f64(r7, d6, vld1q_f64(g6 + i + 14U));
+
+        r0 = vfmsq_f64(r0, d7, vld1q_f64(g7 + i));       r1 = vfmsq_f64(r1, d7, vld1q_f64(g7 + i + 2U));
+        r2 = vfmsq_f64(r2, d7, vld1q_f64(g7 + i + 4U));  r3 = vfmsq_f64(r3, d7, vld1q_f64(g7 + i + 6U));
+        r4 = vfmsq_f64(r4, d7, vld1q_f64(g7 + i + 8U));  r5 = vfmsq_f64(r5, d7, vld1q_f64(g7 + i + 10U));
+        r6 = vfmsq_f64(r6, d7, vld1q_f64(g7 + i + 12U)); r7 = vfmsq_f64(r7, d7, vld1q_f64(g7 + i + 14U));
+
+        vst1q_f64(r + i,       r0); vst1q_f64(r + i + 2U,  r1);
+        vst1q_f64(r + i + 4U,  r2); vst1q_f64(r + i + 6U,  r3);
+        vst1q_f64(r + i + 8U,  r4); vst1q_f64(r + i + 10U, r5);
+        vst1q_f64(r + i + 12U, r6); vst1q_f64(r + i + 14U, r7);
+    }
+    if (i + 8U <= n_pad) {
+        float64x2_t r0 = vld1q_f64(r + i),      r1 = vld1q_f64(r + i + 2U);
+        float64x2_t r2 = vld1q_f64(r + i + 4U), r3 = vld1q_f64(r + i + 6U);
+        r0 = vfmsq_f64(r0, d0, vld1q_f64(g0 + i)); r1 = vfmsq_f64(r1, d0, vld1q_f64(g0 + i + 2U)); r2 = vfmsq_f64(r2, d0, vld1q_f64(g0 + i + 4U)); r3 = vfmsq_f64(r3, d0, vld1q_f64(g0 + i + 6U));
+        r0 = vfmsq_f64(r0, d1, vld1q_f64(g1 + i)); r1 = vfmsq_f64(r1, d1, vld1q_f64(g1 + i + 2U)); r2 = vfmsq_f64(r2, d1, vld1q_f64(g1 + i + 4U)); r3 = vfmsq_f64(r3, d1, vld1q_f64(g1 + i + 6U));
+        r0 = vfmsq_f64(r0, d2, vld1q_f64(g2 + i)); r1 = vfmsq_f64(r1, d2, vld1q_f64(g2 + i + 2U)); r2 = vfmsq_f64(r2, d2, vld1q_f64(g2 + i + 4U)); r3 = vfmsq_f64(r3, d2, vld1q_f64(g2 + i + 6U));
+        r0 = vfmsq_f64(r0, d3, vld1q_f64(g3 + i)); r1 = vfmsq_f64(r1, d3, vld1q_f64(g3 + i + 2U)); r2 = vfmsq_f64(r2, d3, vld1q_f64(g3 + i + 4U)); r3 = vfmsq_f64(r3, d3, vld1q_f64(g3 + i + 6U));
+        r0 = vfmsq_f64(r0, d4, vld1q_f64(g4 + i)); r1 = vfmsq_f64(r1, d4, vld1q_f64(g4 + i + 2U)); r2 = vfmsq_f64(r2, d4, vld1q_f64(g4 + i + 4U)); r3 = vfmsq_f64(r3, d4, vld1q_f64(g4 + i + 6U));
+        r0 = vfmsq_f64(r0, d5, vld1q_f64(g5 + i)); r1 = vfmsq_f64(r1, d5, vld1q_f64(g5 + i + 2U)); r2 = vfmsq_f64(r2, d5, vld1q_f64(g5 + i + 4U)); r3 = vfmsq_f64(r3, d5, vld1q_f64(g5 + i + 6U));
+        r0 = vfmsq_f64(r0, d6, vld1q_f64(g6 + i)); r1 = vfmsq_f64(r1, d6, vld1q_f64(g6 + i + 2U)); r2 = vfmsq_f64(r2, d6, vld1q_f64(g6 + i + 4U)); r3 = vfmsq_f64(r3, d6, vld1q_f64(g6 + i + 6U));
+        r0 = vfmsq_f64(r0, d7, vld1q_f64(g7 + i)); r1 = vfmsq_f64(r1, d7, vld1q_f64(g7 + i + 2U)); r2 = vfmsq_f64(r2, d7, vld1q_f64(g7 + i + 4U)); r3 = vfmsq_f64(r3, d7, vld1q_f64(g7 + i + 6U));
+        vst1q_f64(r + i, r0); vst1q_f64(r + i + 2U, r1);
+        vst1q_f64(r + i + 4U, r2); vst1q_f64(r + i + 6U, r3);
+    }
+}
+
+static inline void neon_flush_k(
+    double * __restrict r,
+    const double * const *g,
+    const double *d,
+    uint32_t nb,
+    uint32_t n_pad
+) {
+    if (nb >= 4U) {
+        neon_flush_4(r, g[0], g[1], g[2], g[3], d[0], d[1], d[2], d[3], n_pad);
+        g += 4;
+        d += 4;
+        nb -= 4U;
+    }
+    if (nb == 3U) {
+        float64x2_t d0 = vdupq_n_f64(d[0]), d1 = vdupq_n_f64(d[1]), d2 = vdupq_n_f64(d[2]);
+        const double *g0 = g[0], *g1 = g[1], *g2 = g[2];
+        for (uint32_t i = 0; i < n_pad; i += 8U) {
+            float64x2_t r0 = vld1q_f64(r + i),      r1 = vld1q_f64(r + i + 2U);
+            float64x2_t r2 = vld1q_f64(r + i + 4U), r3 = vld1q_f64(r + i + 6U);
+            r0 = vfmsq_f64(r0, d0, vld1q_f64(g0 + i)); r1 = vfmsq_f64(r1, d0, vld1q_f64(g0 + i + 2U));
+            r2 = vfmsq_f64(r2, d0, vld1q_f64(g0 + i + 4U)); r3 = vfmsq_f64(r3, d0, vld1q_f64(g0 + i + 6U));
+            r0 = vfmsq_f64(r0, d1, vld1q_f64(g1 + i)); r1 = vfmsq_f64(r1, d1, vld1q_f64(g1 + i + 2U));
+            r2 = vfmsq_f64(r2, d1, vld1q_f64(g1 + i + 4U)); r3 = vfmsq_f64(r3, d1, vld1q_f64(g1 + i + 6U));
+            r0 = vfmsq_f64(r0, d2, vld1q_f64(g2 + i)); r1 = vfmsq_f64(r1, d2, vld1q_f64(g2 + i + 2U));
+            r2 = vfmsq_f64(r2, d2, vld1q_f64(g2 + i + 4U)); r3 = vfmsq_f64(r3, d2, vld1q_f64(g2 + i + 6U));
+            vst1q_f64(r + i, r0); vst1q_f64(r + i + 2U, r1);
+            vst1q_f64(r + i + 4U, r2); vst1q_f64(r + i + 6U, r3);
+        }
+    } else if (nb == 2U) {
+        float64x2_t d0 = vdupq_n_f64(d[0]), d1 = vdupq_n_f64(d[1]);
+        const double *g0 = g[0], *g1 = g[1];
+        for (uint32_t i = 0; i < n_pad; i += 8U) {
+            float64x2_t r0 = vld1q_f64(r + i),      r1 = vld1q_f64(r + i + 2U);
+            float64x2_t r2 = vld1q_f64(r + i + 4U), r3 = vld1q_f64(r + i + 6U);
+            r0 = vfmsq_f64(r0, d0, vld1q_f64(g0 + i)); r1 = vfmsq_f64(r1, d0, vld1q_f64(g0 + i + 2U));
+            r2 = vfmsq_f64(r2, d0, vld1q_f64(g0 + i + 4U)); r3 = vfmsq_f64(r3, d0, vld1q_f64(g0 + i + 6U));
+            r0 = vfmsq_f64(r0, d1, vld1q_f64(g1 + i)); r1 = vfmsq_f64(r1, d1, vld1q_f64(g1 + i + 2U));
+            r2 = vfmsq_f64(r2, d1, vld1q_f64(g1 + i + 4U)); r3 = vfmsq_f64(r3, d1, vld1q_f64(g1 + i + 6U));
+            vst1q_f64(r + i, r0); vst1q_f64(r + i + 2U, r1);
+            vst1q_f64(r + i + 4U, r2); vst1q_f64(r + i + 6U, r3);
+        }
+    } else if (nb == 1U) {
+        float64x2_t d0 = vdupq_n_f64(d[0]);
+        const double *g0 = g[0];
+        for (uint32_t i = 0; i < n_pad; i += 8U) {
+            float64x2_t r0 = vld1q_f64(r + i),      r1 = vld1q_f64(r + i + 2U);
+            float64x2_t r2 = vld1q_f64(r + i + 4U), r3 = vld1q_f64(r + i + 6U);
+            r0 = vfmsq_f64(r0, d0, vld1q_f64(g0 + i)); r1 = vfmsq_f64(r1, d0, vld1q_f64(g0 + i + 2U));
+            r2 = vfmsq_f64(r2, d0, vld1q_f64(g0 + i + 4U)); r3 = vfmsq_f64(r3, d0, vld1q_f64(g0 + i + 6U));
+            vst1q_f64(r + i, r0); vst1q_f64(r + i + 2U, r1);
+            vst1q_f64(r + i + 4U, r2); vst1q_f64(r + i + 6U, r3);
+        }
     }
 }
 
@@ -51,7 +355,8 @@ static uint64_t solve_epflear_simd(
     const double * __restrict Y_all,
     const double * __restrict Y_naive,
     double * __restrict out_data,
-    double * __restrict scratch
+    double * __restrict scratch,
+    uint32_t *out_converged_fits
 ) {
     const uint32_t P = hdr->P;
     const uint32_t P_pad = (P + 7U) & ~7U;
@@ -82,6 +387,7 @@ static uint64_t solve_epflear_simd(
     double *Yc_col = ptr;      ptr += (size_t)EPFL_HOURS * (size_t)W_pad_max;
     double *G = ptr;           ptr += (size_t)P_pad * (size_t)P_pad;
     double *Lchol = ptr;       ptr += (size_t)P_pad * (size_t)P_pad;
+    double *G_act = ptr;       ptr += (size_t)P_pad * (size_t)P_pad;
     double *C = ptr;           ptr += (size_t)EPFL_HOURS * (size_t)P_pad;
     double *mu_x = ptr;        ptr += P_pad;
     double *inv_sd = ptr;      ptr += P_pad;
@@ -89,6 +395,8 @@ static uint64_t solve_epflear_simd(
     double *beta = ptr;        ptr += P_pad;
     double *best_beta = ptr;   ptr += P_pad;
     double *r = ptr;           ptr += P_pad;
+    double *r_act = ptr;       ptr += P_pad;
+    double *beta_snap = ptr;   ptr += P_pad;
     double *ym = ptr;          ptr += 32;
     double *y_var = ptr;       ptr += 32;
     double *dm_buf = ptr;      ptr += n_test;
@@ -107,6 +415,9 @@ static uint64_t solve_epflear_simd(
     double *act_df = sel_lam + (size_t)n_win * (size_t)n_test * EPFL_HOURS;
 
     uint64_t total_cd_updates = 0;
+    uint32_t converged_fits = 0;
+    const double *buf_g[8];
+    double buf_d[8];
 
     for (uint32_t ti = 0; ti < n_test; ti++) {
         const uint32_t day_idx = t_start + ti;
@@ -197,27 +508,9 @@ static uint64_t solve_epflear_simd(
                 y_var[h] = v * inv_W;
             }
 
-            /* 3. Symmetric Gram matrix G = (1/W) Xs^T Xs using NEON dot products */
-            memset(G, 0, (size_t)P_pad * P_pad * sizeof(double));
-            for (uint32_t i = 0; i < P; i++) {
-                const double *xi = Xs_col + (size_t)i * W_pad;
-                for (uint32_t j = i; j < P; j++) {
-                    const double *xj = Xs_col + (size_t)j * W_pad;
-                    double val = neon_dot(xi, xj, W_pad) * inv_W;
-                    G[(size_t)i * P_pad + j] = val;
-                    G[(size_t)j * P_pad + i] = val;
-                }
-            }
-
-            /* 4. Cross-covariance C[h, j] = (1/W) Xs_j^T Yc_h */
-            for (uint32_t h = 0; h < EPFL_HOURS; h++) {
-                const double *yh = Yc_col + (size_t)h * W_pad;
-                double *ch = C + (size_t)h * P_pad;
-                for (uint32_t j = 0; j < P; j++) {
-                    ch[j] = neon_dot(Xs_col + (size_t)j * W_pad, yh, W_pad) * inv_W;
-                }
-                for (uint32_t j = P; j < P_pad; j++) ch[j] = 0.0;
-            }
+            /* 3 & 4. 4x4 Register-Blocked NEON SYRK & GEMM (matched to epflear_arm64) */
+            neon_syrk_4x4(Xs_col, G, P_pad, W_pad, inv_W);
+            neon_gemm_4x4(Yc_col, Xs_col, C, P_pad, W_pad, inv_W);
 
             /* 5. Ridge benchmark on max window via Cholesky of (G + alpha * I) */
             if (wi == max_w_idx) {
@@ -271,7 +564,7 @@ static uint64_t solve_epflear_simd(
                 }
             }
 
-            /* 6. Per-hour Lasso path with warm starts + active-set KKT CD + AICc/BIC */
+            /* 6. Per-hour Lasso path: Active-Submatrix G_act + Rank-8 Delayed Flush */
             uint32_t df_cap = (uint32_t)(df_cap_frac * (double)W);
             if (df_cap < 1U) df_cap = 1U;
             if (df_cap > W - 2U) df_cap = W - 2U;
@@ -289,8 +582,12 @@ static uint64_t solve_epflear_simd(
                     fc_win[out_idx] = ym[h];
                     sel_lam[out_idx] = 0.0;
                     act_df[out_idx] = 0.0;
+                    converged_fits++;
                     continue;
                 }
+
+                double sd_y = sqrt(y_var[h]);
+                double eff_tol = cd_tol * (sd_y > 1.0 ? sd_y : 1.0);
 
                 memset(beta, 0, (size_t)P_pad * sizeof(double));
                 memset(best_beta, 0, (size_t)P_pad * sizeof(double));
@@ -301,47 +598,127 @@ static uint64_t solve_epflear_simd(
                 double best_lam = lam_max;
                 uint32_t best_df = 0;
                 double lam = lam_max;
+                int all_conv = 1;
 
                 for (uint32_t kl = 0; kl < n_lam; kl++) {
                     uint32_t sweeps = 0;
+                    int lam_conv = 0;
                     while (sweeps < max_iter) {
-                        while (sweeps < max_iter && n_act > 0) {
-                            sweeps++;
-                            double max_diff = 0.0;
+                        int act_conv = 1;
+                        if (n_act > 0U) {
+                            uint32_t n_pad = (n_act + 7U) & ~7U;
                             for (uint32_t m = 0; m < n_act; m++) {
                                 uint32_t j = act_idx[m];
-                                double old_b = beta[j];
-                                double z = r[j] + old_b;
-                                double new_b = soft_thresh(z, lam);
-                                double diff = new_b - old_b;
-                                if (diff != 0.0) {
-                                    beta[j] = new_b;
-                                    neon_axpy_sub(r, G + (size_t)j * P_pad, diff, P_pad);
-                                    total_cd_updates++;
-                                    double ad = fabs(diff);
-                                    if (ad > max_diff) max_diff = ad;
+                                beta_snap[m] = beta[j];
+                                r_act[m] = r[j];
+                            }
+                            for (uint32_t m = n_act; m < n_pad; m++) r_act[m] = 0.0;
+
+                            act_conv = 0;
+                            while (sweeps < max_iter) {
+                                sweeps++;
+                                double max_diff = 0.0;
+                                uint32_t nb = 0;
+                                for (uint32_t m = 0; m < n_act; m++) {
+                                    uint32_t j = act_idx[m];
+                                    double rj = r_act[m];
+                                    for (uint32_t b = 0; b < nb; b++) {
+                                        rj -= buf_g[b][m] * buf_d[b];
+                                    }
+                                    double old_b = beta[j];
+                                    double z = rj + old_b;
+                                    double new_b = soft_thresh(z, lam);
+                                    double diff = new_b - old_b;
+                                    if (diff != 0.0) {
+                                        beta[j] = new_b;
+                                        double ad = fabs(diff);
+                                        if (ad > max_diff) max_diff = ad;
+                                        buf_g[nb] = G_act + (size_t)m * P_pad;
+                                        buf_d[nb] = diff;
+                                        nb++;
+                                        if (nb == 8U) {
+                                            total_cd_updates += 8U;
+                                            neon_flush_8(r_act, buf_g, buf_d, n_pad);
+                                            nb = 0;
+                                        }
+                                    }
+                                }
+                                if (nb > 0U) {
+                                    total_cd_updates += nb;
+                                    neon_flush_k(r_act, buf_g, buf_d, nb, n_pad);
+                                }
+                                if (max_diff < eff_tol) {
+                                    act_conv = 1;
+                                    break;
                                 }
                             }
-                            if (max_diff < cd_tol) break;
-                        }
 
+                            /* Flush net active-set delta into full r[0..P_pad-1] in Rank-8 batches */
+                            uint32_t nb = 0;
+                            for (uint32_t m = 0; m < n_act; m++) {
+                                uint32_t j = act_idx[m];
+                                double delta = beta[j] - beta_snap[m];
+                                if (delta != 0.0) {
+                                    buf_g[nb] = G + (size_t)j * P_pad;
+                                    buf_d[nb] = delta;
+                                    nb++;
+                                    if (nb == 8U) {
+                                        neon_flush_8(r, buf_g, buf_d, P_pad);
+                                        nb = 0;
+                                    }
+                                }
+                            }
+                            if (nb > 0U) {
+                                neon_flush_k(r, buf_g, buf_d, nb, P_pad);
+                            }
+                        }
+                        if (!act_conv) break;
+
+                        /* Full KKT check & active-set entry */
                         uint32_t entered = 0;
+                        uint32_t nb = 0;
                         for (uint32_t j = 0; j < P; j++) {
                             if (inv_sd[j] == 0.0 || active[j]) continue;
                             double rj = r[j];
+                            for (uint32_t b = 0; b < nb; b++) {
+                                rj -= buf_g[b][j] * buf_d[b];
+                            }
                             if (fabs(rj) > lam) {
                                 active[j] = 1;
-                                act_idx[n_act++] = j;
+                                uint32_t idx = n_act++;
+                                act_idx[idx] = j;
+                                const double *gj = G + (size_t)j * P_pad;
+                                double *gact_new = G_act + (size_t)idx * P_pad;
+                                for (uint32_t k = 0; k < idx; k++) {
+                                    double v = gj[act_idx[k]];
+                                    gact_new[k] = v;
+                                    G_act[(size_t)k * P_pad + idx] = v;
+                                }
+                                gact_new[idx] = gj[j];
                                 double new_b = soft_thresh(rj, lam);
                                 beta[j] = new_b;
-                                neon_axpy_sub(r, G + (size_t)j * P_pad, new_b, P_pad);
-                                total_cd_updates++;
                                 entered = 1;
+                                buf_g[nb] = gj;
+                                buf_d[nb] = new_b;
+                                nb++;
+                                if (nb == 8U) {
+                                    total_cd_updates += 8U;
+                                    neon_flush_8(r, buf_g, buf_d, P_pad);
+                                    nb = 0;
+                                }
                             }
                         }
-                        if (!entered) break;
+                        if (nb > 0U) {
+                            total_cd_updates += nb;
+                            neon_flush_k(r, buf_g, buf_d, nb, P_pad);
+                        }
+                        if (!entered) {
+                            lam_conv = 1;
+                            break;
+                        }
                         sweeps++;
                     }
+                    if (!lam_conv) all_conv = 0;
 
                     uint32_t df = 0;
                     float64x2_t vdot = vdupq_n_f64(0.0);
@@ -356,7 +733,7 @@ static uint64_t solve_epflear_simd(
                     double mse = y_var[h] - vaddvq_f64(vdot);
                     if (mse < 1e-12) mse = 1e-12;
 
-                    if (kl == 0 || df < df_cap) {
+                    if (lam_conv && (kl == 0U || df < df_cap)) {
                         double score;
                         if (criterion == 0U) {
                             double ddf = (double)df;
@@ -376,6 +753,7 @@ static uint64_t solve_epflear_simd(
                     lam *= lam_ratio;
                 }
 
+                if (all_conv) converged_fits++;
                 fc_win[out_idx] = ym[h] + neon_dot(x_new, best_beta, P_pad);
                 sel_lam[out_idx] = best_lam;
                 act_df[out_idx] = (double)best_df;
@@ -451,7 +829,7 @@ static uint64_t solve_epflear_simd(
                     lb += eb;
                 }
             }
-            dm_buf[ti] = la - lb;
+            dm_buf[ti] = is_l2[c] ? (sqrt(la) - sqrt(lb)) : (la - lb);
         }
         compute_dm_hln(dm_buf, n_test, nw_lags, &dm_daily[c], &hln_daily[c]);
 
@@ -472,6 +850,7 @@ static uint64_t solve_epflear_simd(
         }
     }
 
+    *out_converged_fits = converged_fits;
     return total_cd_updates;
 }
 
@@ -569,9 +948,9 @@ int main(int argc, char **argv) {
     uint32_t W_pad_max = (max_w + 3U) & ~3U;
     size_t scratch_doubles = (size_t)P_pad * W_pad_max
                            + (size_t)EPFL_HOURS * W_pad_max
-                           + 2ULL * P_pad * P_pad
+                           + 3ULL * P_pad * P_pad
                            + (size_t)EPFL_HOURS * P_pad
-                           + 8ULL * P_pad + 64ULL + hdr.n_test + P_pad;
+                           + 10ULL * P_pad + 64ULL + hdr.n_test + P_pad;
     size_t scratch_size = scratch_doubles * sizeof(double) + 4096U;
     double *scratch = (double *)mmap(NULL, scratch_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (scratch == MAP_FAILED) {
@@ -587,9 +966,10 @@ int main(int argc, char **argv) {
     const double *Y_naive = Y_all + (size_t)hdr.T * hdr.H;
     double *out_data = (double *)(out_buf + sizeof(EpflOutHeader));
 
+    uint32_t converged_fits = 0;
     uint64_t freq = read_cntfrq();
     uint64_t t0 = read_cntvct();
-    uint64_t cd_updates = solve_epflear_simd(&hdr, X_all, Y_all, Y_naive, out_data, scratch);
+    uint64_t cd_updates = solve_epflear_simd(&hdr, X_all, Y_all, Y_naive, out_data, scratch, &converged_fits);
     uint64_t t1 = read_cntvct();
     uint64_t ticks = t1 - t0;
     double elapsed = (double)ticks / (double)freq;
@@ -617,6 +997,7 @@ int main(int argc, char **argv) {
     ohdr.n_test = hdr.n_test;
     ohdr.H = hdr.H;
     ohdr.n_win = hdr.n_win;
+    ohdr.converged_fits = converged_fits;
     ohdr.ticks = ticks;
     ohdr.freq = freq;
     ohdr.cd_updates = cd_updates;

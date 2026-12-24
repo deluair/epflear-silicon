@@ -1,4 +1,4 @@
-"""Comprehensive verification, parity, hardening, and exact exit-code test suite."""
+"""Comprehensive verification, parity, hardening, disassembly, and exact exit-code test suite."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ import math
 import os
 import re
 import shutil
+import socket
 import struct
 import subprocess
 import sys
@@ -70,24 +71,24 @@ def _pack_default(path: Path, T: int = 48, P: int = 11, t_start: int = 32, n_tes
     pack_input_bin(
         path, X, Y, Yn,
         windows=(16, 24, 32), t_start=t_start, n_test=n_test,
-        n_lam=12, max_iter=60, criterion=0, nw_lags=2,
+        n_lam=12, max_iter=200, criterion=0, nw_lags=2,
         lambda_ratio=0.75, cd_tol=1e-5, ridge_alpha=0.05, df_cap_frac=0.6,
     )
 
 
 # ----------------------------------------------------------------------
-# 1. Exact Exit-Code Hardening Tests across ALL 3 Binaries
+# 1. Exact Exit-Code Hardening Tests (1..9) across ALL 3 Binaries
 # ----------------------------------------------------------------------
 @pytest.mark.parametrize("binary", ALL_BINS, ids=["c", "c_simd", "arm64"])
 def test_exit_code_1_usage(binary: Path) -> None:
-    assert subprocess.run([str(binary)]).returncode == 1
-    assert subprocess.run([str(binary), "only_one"]).returncode == 1
-    assert subprocess.run([str(binary), "a", "b", "c"]).returncode == 1
+    assert subprocess.run([str(binary)], check=False).returncode == 1
+    assert subprocess.run([str(binary), "only_one"], check=False).returncode == 1
+    assert subprocess.run([str(binary), "a", "b", "c"], check=False).returncode == 1
 
 
 @pytest.mark.parametrize("binary", ALL_BINS, ids=["c", "c_simd", "arm64"])
 def test_exit_code_2_missing_input(binary: Path, tmp_path: Path) -> None:
-    rc = subprocess.run([str(binary), str(tmp_path / "nope.bin"), str(tmp_path / "out.bin")]).returncode
+    rc = subprocess.run([str(binary), str(tmp_path / "nope.bin"), str(tmp_path / "out.bin")], check=False).returncode
     assert rc == 2
 
 
@@ -95,14 +96,14 @@ def test_exit_code_2_missing_input(binary: Path, tmp_path: Path) -> None:
 def test_exit_code_3_bad_magic_and_short_file(binary: Path, tmp_path: Path) -> None:
     short_f = tmp_path / "short.bin"
     short_f.write_bytes(b"EPFLv01\x00" + b"\x00" * 10)
-    assert subprocess.run([str(binary), str(short_f), str(tmp_path / "out.bin")]).returncode == 3
+    assert subprocess.run([str(binary), str(short_f), str(tmp_path / "out.bin")], check=False).returncode == 3
 
     bad_magic = tmp_path / "bad_magic.bin"
     _pack_default(bad_magic)
     raw = bytearray(bad_magic.read_bytes())
     raw[0:4] = b"NOPE"
     bad_magic.write_bytes(bytes(raw))
-    assert subprocess.run([str(binary), str(bad_magic), str(tmp_path / "out.bin")]).returncode == 3
+    assert subprocess.run([str(binary), str(bad_magic), str(tmp_path / "out.bin")], check=False).returncode == 3
 
 
 @pytest.mark.parametrize("binary", ALL_BINS, ids=["c", "c_simd", "arm64"])
@@ -146,7 +147,7 @@ def test_exit_code_4_bad_dims_and_domain(binary: Path, tmp_path: Path, field_idx
     fields[field_idx] = bad_val
     raw[:96] = struct.pack(IN_HDR_FMT, *fields)
     p.write_bytes(bytes(raw))
-    rc = subprocess.run([str(binary), str(p), str(tmp_path / "out.bin")]).returncode
+    rc = subprocess.run([str(binary), str(p), str(tmp_path / "out.bin")], check=False).returncode
     assert rc == 4
 
 
@@ -156,25 +157,29 @@ def test_exit_code_5_size_mismatch(binary: Path, tmp_path: Path) -> None:
     _pack_default(p)
     data = p.read_bytes()
     p.write_bytes(data[:-8])
-    assert subprocess.run([str(binary), str(p), str(tmp_path / "out.bin")]).returncode == 5
+    assert subprocess.run([str(binary), str(p), str(tmp_path / "out.bin")], check=False).returncode == 5
 
     p2 = tmp_path / "extra.bin"
     p2.write_bytes(data + b"\x00" * 8)
-    assert subprocess.run([str(binary), str(p2), str(tmp_path / "out.bin")]).returncode == 5
+    assert subprocess.run([str(binary), str(p2), str(tmp_path / "out.bin")], check=False).returncode == 5
 
 
 @pytest.mark.parametrize("binary", ALL_BINS, ids=["c", "c_simd", "arm64"])
 @pytest.mark.parametrize("bad_scalar", [math.nan, math.inf, -math.inf])
 def test_exit_code_6_nonfinite_input(binary: Path, tmp_path: Path, bad_scalar: float) -> None:
+    T, P = 48, 11
     p = tmp_path / "nan_in.bin"
-    _pack_default(p)
+    _pack_default(p, T=T, P=P)
     raw = bytearray(p.read_bytes())
-    # Corrupt one double in X, one in Y, one in Y_naive
-    for offset in (96, len(raw) - 8):
+    # Explicitly corrupt one double in X, one in Y, and one in Y_naive
+    off_x = 96
+    off_y = 96 + (T * P) * 8
+    off_yn = 96 + (T * P + T * 24) * 8
+    for offset in (off_x, off_y, off_yn):
         mut = bytearray(raw)
         mut[offset : offset + 8] = struct.pack("<d", bad_scalar)
         p.write_bytes(bytes(mut))
-        assert subprocess.run([str(binary), str(p), str(tmp_path / "out.bin")]).returncode == 6
+        assert subprocess.run([str(binary), str(p), str(tmp_path / "out.bin")], check=False).returncode == 6
 
 
 @pytest.mark.parametrize("binary", ALL_BINS, ids=["c", "c_simd", "arm64"])
@@ -184,19 +189,19 @@ def test_exit_code_7_toctou_free_aliasing_preserves_input(binary: Path, tmp_path
     orig_hash = hashlib.sha256(p.read_bytes()).hexdigest()
 
     # Direct same-path alias
-    assert subprocess.run([str(binary), str(p), str(p)]).returncode == 7
+    assert subprocess.run([str(binary), str(p), str(p)], check=False).returncode == 7
     assert hashlib.sha256(p.read_bytes()).hexdigest() == orig_hash
 
     # Symlink alias
     sym = tmp_path / "in_sym.bin"
     sym.symlink_to(p)
-    assert subprocess.run([str(binary), str(p), str(sym)]).returncode == 7
+    assert subprocess.run([str(binary), str(p), str(sym)], check=False).returncode == 7
     assert hashlib.sha256(p.read_bytes()).hexdigest() == orig_hash
 
     # Hardlink alias
     hl = tmp_path / "in_hl.bin"
     os.link(p, hl)
-    assert subprocess.run([str(binary), str(p), str(hl)]).returncode == 7
+    assert subprocess.run([str(binary), str(p), str(hl)], check=False).returncode == 7
     assert hashlib.sha256(p.read_bytes()).hexdigest() == orig_hash
 
 
@@ -205,7 +210,30 @@ def test_exit_code_8_unwritable_output(binary: Path, tmp_path: Path) -> None:
     p = tmp_path / "in.bin"
     _pack_default(p)
     bad_out = tmp_path / "missing_subdir" / "out.bin"
-    assert subprocess.run([str(binary), str(p), str(bad_out)]).returncode == 8
+    assert subprocess.run([str(binary), str(p), str(bad_out)], check=False).returncode == 8
+
+
+@pytest.mark.parametrize("binary", ALL_BINS, ids=["c", "c_simd", "arm64"])
+def test_exit_code_9_nonfinite_output_overflow(binary: Path, tmp_path: Path) -> None:
+    """Finite extreme inputs that overflow intermediate variance/RMSE must exit with exact code 9."""
+    T, P, t_start, n_test = 48, 8, 32, 6
+    X, Y, Yn = make_synthetic_problem(seed=99, T=T, P=P, windows=(16, 24, 32), t_start=t_start, n_test=n_test)
+    # Alternating finite +/-1e200 in Y overflows squared error & variance to +Inf
+    Y = np.where((np.arange(T)[:, None] + np.arange(24)[None, :]) % 2 == 0, 1e200, -1e200)
+    Yn = np.zeros((n_test, 24), dtype=np.float64)
+    in_p = tmp_path / "overflow_in.bin"
+    out_p = tmp_path / "overflow_out.bin"
+    out_p.write_bytes(b"SENTINEL")
+    pack_input_bin(
+        in_p, X, Y, Yn,
+        windows=(16, 24, 32), t_start=t_start, n_test=n_test,
+        n_lam=8, max_iter=50, criterion=0, nw_lags=2,
+        lambda_ratio=0.75, cd_tol=1e-4, ridge_alpha=0.05, df_cap_frac=0.5,
+    )
+    rc = subprocess.run([str(binary), str(in_p), str(out_p)], check=False).returncode
+    assert rc == 9
+    # Post-compute guard must abort BEFORE ftruncate/write, preserving existing destination bytes
+    assert out_p.read_bytes() == b"SENTINEL"
 
 
 # ----------------------------------------------------------------------
@@ -240,15 +268,15 @@ def test_four_engine_parity(
     pack_input_bin(
         in_p, X, Y, Yn,
         windows=windows, t_start=t_start, n_test=n_test,
-        n_lam=16, max_iter=80, criterion=criterion, nw_lags=2,
-        lambda_ratio=0.72, cd_tol=1e-6, ridge_alpha=0.05, df_cap_frac=0.6,
+        n_lam=16, max_iter=400, criterion=criterion, nw_lags=2,
+        lambda_ratio=0.72, cd_tol=1e-5, ridge_alpha=0.05, df_cap_frac=0.6,
     )
 
     ref = solve_epflear_numpy(
         X, Y, Yn,
         windows=windows, t_start=t_start, n_test=n_test,
-        n_lam=16, max_iter=80, criterion=criterion, nw_lags=2,
-        lambda_ratio=0.72, cd_tol=1e-6, ridge_alpha=0.05, df_cap_frac=0.6,
+        n_lam=16, max_iter=400, criterion=criterion, nw_lags=2,
+        lambda_ratio=0.72, cd_tol=1e-5, ridge_alpha=0.05, df_cap_frac=0.6,
     )
 
     outputs = {}
@@ -261,6 +289,9 @@ def test_four_engine_parity(
         assert got["flags"] == 1
         assert got["ticks"] > 0
         assert got["freq"] > 0
+        assert got["converged_fits"] == ref["converged_fits"], (
+            f"{name} converged_fits {got['converged_fits']} != ref {ref['converged_fits']}"
+        )
         for key in (
             "metrics", "dm_daily", "hln_daily", "dm_hourly", "hln_hourly",
             "forecasts_win", "forecasts_ens", "forecasts_ridge", "selected_lambda",
@@ -315,7 +346,12 @@ def test_direct_arm64_subnormal_log_probe(tmp_path: Path) -> None:
     probe_bin = tmp_path / "log_probe"
     probe_bin.write_bytes(macho)
     os.chmod(probe_bin, 0o755)
-    subprocess.run(["codesign", "-f", "-s", "-", str(probe_bin)], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    subprocess.run(
+        ["codesign", "-f", "-s", "-", str(probe_bin)],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
     raw = subprocess.check_output([str(probe_bin)])
     vals = struct.unpack(f"<{len(xs)}d", raw)
     for x, got in zip(xs, vals):
@@ -325,19 +361,18 @@ def test_direct_arm64_subnormal_log_probe(tmp_path: Path) -> None:
 
 
 # ----------------------------------------------------------------------
-# 4. Raw ARM64 Mach-O Binary Hygiene & Disassembly Audit
+# 4. Raw ARM64 Mach-O Binary Hygiene & Operand-Aware Reg-31 Audit
 # ----------------------------------------------------------------------
-def test_arm64_binary_hygiene() -> None:
+def test_arm64_binary_hygiene_and_reg31_audit() -> None:
     assert BIN_ARM.stat().st_size <= 65536
     otool_l = subprocess.check_output(["otool", "-L", str(BIN_ARM)], text=True).strip().splitlines()
-    # First line is binary path header; zero linked libraries after it
     assert len(otool_l) == 1, f"Unexpected linked libraries: {otool_l}"
 
-    nm_res = subprocess.run(["nm", "-u", str(BIN_ARM)], capture_output=True, text=True)
+    nm_res = subprocess.run(["nm", "-u", str(BIN_ARM)], capture_output=True, text=True, check=False)
     assert nm_res.returncode == 0
     assert nm_res.stdout.strip() == ""
 
-    cs_res = subprocess.run(["codesign", "-vvv", str(BIN_ARM)], capture_output=True, text=True)
+    cs_res = subprocess.run(["codesign", "-vvv", str(BIN_ARM)], capture_output=True, text=True, check=False)
     assert cs_res.returncode == 0
 
     disasm = subprocess.check_output(["otool", "-tV", str(BIN_ARM)], text=True)
@@ -346,22 +381,40 @@ def test_arm64_binary_hygiene() -> None:
     neon_cnt = len(re.findall(r"\.(?:2d|16b)\b", disasm))
     assert neon_cnt >= 100
 
+    # Operand-aware reg-31 (sp / xzr / wzr) misuse check across every decoded instruction
+    for line in disasm.splitlines():
+        m = re.match(r"^[0-9a-f]{16}\t([a-z0-9_.]+)\s*(.*)$", line)
+        if not m:
+            continue
+        mnem, ops = m.group(1), m.group(2).strip()
+        # xzr / wzr must NEVER be used as a memory base pointer [xzr...] / [wzr...]
+        assert not re.search(r"\[\s*[xw]zr\b", ops), f"Zero register used as memory base: {line}"
+        # sp must ONLY appear in valid stack-pointer ops (memory base [sp...], add/sub sp, or mov reg, sp)
+        if re.search(r"\bsp\b", ops):
+            valid_sp = (
+                bool(re.search(r"\[\s*sp\b", ops))
+                or (mnem in ("add", "sub") and re.match(r"^sp,\s*sp,\s*#", ops))
+                or (mnem == "mov" and bool(re.match(r"^(?:x\d+|fp),\s*sp$", ops)))
+            )
+            assert valid_sp, f"Suspect sp register operand usage: {line}"
+
 
 # ----------------------------------------------------------------------
-# 5. Fail-Closed Manifest & CLI Exclusivity Tests
+# 5. Fail-Closed Manifest & Exact CLI Exclusivity Tests
 # ----------------------------------------------------------------------
 def test_fetch_data_verify_and_mutual_exclusivity(tmp_path: Path) -> None:
     fetch_script = REPO_ROOT / "scripts" / "fetch_data.py"
-    # Mutually exclusive flags MUST fail
+    # Mutually exclusive flags MUST fail with exact argparse exit code 2
     r_excl = subprocess.run(
         [sys.executable, str(fetch_script), "--verify", "--download"],
         capture_output=True,
         text=True,
+        check=False,
     )
-    assert r_excl.returncode != 0
+    assert r_excl.returncode == 2
 
     # Real data/ passes read-only --verify
-    r_ok = subprocess.run([sys.executable, str(fetch_script), "--verify"], capture_output=True, text=True)
+    r_ok = subprocess.run([sys.executable, str(fetch_script), "--verify"], capture_output=True, text=True, check=False)
     assert r_ok.returncode == 0
 
     # Extra untracked file in a cloned data/ MUST fail closed
@@ -370,38 +423,45 @@ def test_fetch_data_verify_and_mutual_exclusivity(tmp_path: Path) -> None:
     (sandbox_repo / "scripts").mkdir()
     shutil.copy2(fetch_script, sandbox_repo / "scripts" / "fetch_data.py")
 
-    assert subprocess.run([sys.executable, str(sandbox_repo / "scripts" / "fetch_data.py"), "--verify"]).returncode == 0
+    assert subprocess.run([sys.executable, str(sandbox_repo / "scripts" / "fetch_data.py"), "--verify"], check=False).returncode == 0
 
     extra_f = sandbox_repo / "data" / "rogue.txt"
     extra_f.write_text("rogue")
-    assert subprocess.run([sys.executable, str(sandbox_repo / "scripts" / "fetch_data.py"), "--verify"]).returncode == 1
+    assert subprocess.run([sys.executable, str(sandbox_repo / "scripts" / "fetch_data.py"), "--verify"], check=False).returncode == 1
     extra_f.unlink()
 
     # Missing file MUST fail closed
     (sandbox_repo / "data" / "nyiso_nyc_panel_2024_2025.csv").unlink()
-    assert subprocess.run([sys.executable, str(sandbox_repo / "scripts" / "fetch_data.py"), "--verify"]).returncode == 1
+    assert subprocess.run([sys.executable, str(sandbox_repo / "scripts" / "fetch_data.py"), "--verify"], check=False).returncode == 1
 
 
 # ----------------------------------------------------------------------
-# 6. Repo Hygiene: Zero .github/workflows & Zero Private Literals
+# 6. Repo Hygiene: Zero .github/workflows & Full Tracked-File Privacy Scan
 # ----------------------------------------------------------------------
 def test_repo_zero_github_and_privacy() -> None:
     assert not (REPO_ROOT / ".github").exists()
-    # Construct path/email regexes without embedding literal private strings
-    pat = re.compile(
-        r"(/" + r"Users/|/" + r"tmp/|@" + r"gmail\.com|@" + r"outlook\.com|@" + r"yahoo\.com)",
-        re.IGNORECASE,
-    )
-    for p in REPO_ROOT.rglob("*"):
+    parts = [
+        b"/" + b"Users/",
+        b"/" + b"tmp/",
+        b"/" + b"Volumes/",
+        b"@" + b"gmail.com",
+        b"@" + b"outlook.com",
+        b"@" + b"yahoo.com",
+    ]
+    host = socket.gethostname().split(".")[0].lower()
+    if len(host) >= 4 and host not in ("localhost", "apple"):
+        parts.append(host.encode("ascii", errors="ignore"))
+    pat = re.compile(b"|".join(re.escape(x) for x in parts if x), re.IGNORECASE)
+
+    tracked = subprocess.check_output(["git", "ls-files"], cwd=REPO_ROOT, text=True).splitlines()
+    assert tracked, "Expected tracked git files"
+    for rel in tracked:
+        p = REPO_ROOT / rel
         if not p.is_file():
             continue
-        rel = p.relative_to(REPO_ROOT).as_posix()
-        if rel.startswith((".git/", "dist/", "data/raw/", "__pycache__/", ".pytest_cache/")):
-            continue
-        if p.suffix in (".png", ".jpg", ".bin", ".zip", ".pyc"):
-            continue
-        text = p.read_text(encoding="utf-8", errors="ignore")
-        assert not pat.search(text), f"Private path or personal email found in {rel}"
+        raw = p.read_bytes()
+        assert not pat.search(raw), f"Private path, email, or host identifier found in tracked file: {rel}"
+
     receipt_p = REPO_ROOT / "results" / "nyiso_nyc_receipt.json"
     if receipt_p.is_file():
         data = json.loads(receipt_p.read_text(encoding="utf-8"))

@@ -62,7 +62,7 @@ typedef struct {
     uint32_t n_test;
     uint32_t H;
     uint32_t n_win;
-    uint32_t reserved;
+    uint32_t converged_fits;
     uint64_t ticks;
     uint64_t freq;
     uint64_t cd_updates;
@@ -189,8 +189,11 @@ static inline void compute_dm_hln(
     double se = sqrt(var_nw * inv_n);
     double dm = mean / se;
 
-    double h_eff = (double)(nw_lags + 1U);
-    double num = (double)n + 1.0 - 2.0 * h_eff + h_eff * (h_eff - 1.0) * inv_n;
+    /* Harvey-Leybourne-Newbold (1997) finite-sample adjustment for day-ahead horizon h = 1,
+     * retaining Bartlett Newey-West HAC lag L = nw_lags for long-run variance estimation:
+     * sqrt((T + 1 - 2*h + h*(h-1)/T) / T) = sqrt((T - 1) / T) for h = 1. */
+    const double h_lead = 1.0;
+    double num = (double)n + 1.0 - 2.0 * h_lead + h_lead * (h_lead - 1.0) * inv_n;
     if (num < 1e-12) num = 1e-12;
     double hln = dm * sqrt(num * inv_n);
 

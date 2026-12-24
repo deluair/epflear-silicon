@@ -1,8 +1,10 @@
 """NumPy reference implementation and binary protocol I/O for epflear-silicon.
 
-Implements Lago et al. (2021) LEAR multi-window Lasso-Estimated AutoRegressive
-day-ahead 24-hourly electricity price forecasting, Ridge benchmark, and
-Diebold-Mariano / Harvey-Leybourne-Newbold tests with Newey-West HAC variance.
+Implements a Lago et al. (2021)-inspired LEAR variant for day-ahead 24-hourly
+electricity price forecasting (raw price levels, 56/84/364-day windows, active-
+submatrix coordinate-descent Lasso path with sigma_y-scaled convergence gate and
+AICc/BIC selection), Cholesky Ridge benchmark, and Diebold-Mariano /
+Harvey-Leybourne-Newbold (h=1, Euclidean daily L2) tests with Newey-West HAC.
 """
 
 from __future__ import annotations
@@ -54,19 +56,19 @@ def build_lear_design(
     L_nyca: np.ndarray,
     dow: np.ndarray,
 ) -> tuple[list[str], np.ndarray, np.ndarray, np.ndarray]:
-    """Construct exact Lago et al. (2021) 247-feature LEAR design matrix.
+    """Construct 247-feature LEAR-variant design matrix (inspired by Lago et al. 2021).
 
     Features per delivery day d (7-day warmup -> aligned index i = d - 7):
       [  0: 24] p_{d-1, 0..23}  (lag-1 day-ahead NYC LBMP)
       [ 24: 48] p_{d-2, 0..23}  (lag-2 day-ahead NYC LBMP)
       [ 48: 72] p_{d-3, 0..23}  (lag-3 day-ahead NYC LBMP)
       [ 72: 96] p_{d-7, 0..23}  (lag-7 day-ahead NYC LBMP)
-      [ 96:120] L^{NYC}_{d, 0..23}    (day-ahead NYC load forecast)
+      [ 96:120] L^{NYC}_{d, 0..23}    (archived (d-1)isolf.csv NYC load forecast)
       [120:144] L^{NYC}_{d-1, 0..23}  (lag-1 NYC load forecast)
       [144:168] L^{NYC}_{d-7, 0..23}  (lag-7 NYC load forecast)
-      [168:192] L^{NYCA}_{d, 0..23}   (day-ahead NYCA total load forecast)
-      [192:216] L^{NYCA}_{d-1, 0..23} (lag-1 NYCA total load forecast)
-      [216:240] L^{NYCA}_{d-7, 0..23} (lag-7 NYCA total load forecast)
+      [168:192] L^{NYCA}_{d, 0..23}   (archived (d-1)isolf.csv NYCA load forecast)
+      [192:216] L^{NYCA}_{d-1, 0..23} (lag-1 NYCA load forecast)
+      [216:240] L^{NYCA}_{d-7, 0..23} (lag-7 NYCA load forecast)
       [240:247] day-of-week one-hot dummies (Mon..Sun)
     """
     n_raw = Y.shape[0]
@@ -164,7 +166,7 @@ def read_output_bin(path: Path) -> dict[str, object]:
     raw = path.read_bytes()
     if len(raw) < 64:
         raise ValueError(f"Output file too short: {len(raw)} bytes")
-    magic, n_test, H, n_win, reserved, ticks, freq, cd_updates, elapsed_sec, flags = struct.unpack(
+    magic, n_test, H, n_win, converged_fits, ticks, freq, cd_updates, elapsed_sec, flags = struct.unpack(
         OUT_HDR_FMT, raw[:64]
     )
     if magic != OUT_MAGIC:
@@ -200,7 +202,7 @@ def read_output_bin(path: Path) -> dict[str, object]:
         "n_test": n_test,
         "H": H,
         "n_win": n_win,
-        "reserved": reserved,
+        "converged_fits": converged_fits,
         "ticks": ticks,
         "freq": freq,
         "cd_updates": cd_updates,
@@ -231,8 +233,9 @@ def compute_dm_hln_py(d: np.ndarray, nw_lags: int) -> tuple[float, float]:
         var_nw += 2.0 * wt * gk
     var_nw = max(var_nw, 1e-30)
     dm = mean / math.sqrt(var_nw / n)
-    h_eff = float(nw_lags + 1)
-    num = max(n + 1.0 - 2.0 * h_eff + h_eff * (h_eff - 1.0) / n, 1e-12)
+    # Harvey-Leybourne-Newbold (1997) adjustment for day-ahead horizon h = 1
+    h_lead = 1.0
+    num = max(n + 1.0 - 2.0 * h_lead + h_lead * (h_lead - 1.0) / n, 1e-12)
     hln = dm * math.sqrt(num / n)
     return dm, hln
 
@@ -275,6 +278,7 @@ def solve_epflear_numpy(
     sel_lam = np.zeros((n_win, n_test, H), dtype=np.float64)
     act_df = np.zeros((n_win, n_test, H), dtype=np.float64)
     total_cd_updates = 0
+    converged_fits = 0
 
     for ti in range(n_test):
         day_idx = t_start + ti
@@ -316,41 +320,64 @@ def solve_epflear_numpy(
                     fc_win[wi, ti, h] = ym[h]
                     sel_lam[wi, ti, h] = 0.0
                     act_df[wi, ti, h] = 0.0
+                    converged_fits += 1
                     continue
+
+                sd_y = math.sqrt(float(y_var[h]))
+                eff_tol = cd_tol * max(1.0, sd_y)
 
                 beta = np.zeros(P, dtype=np.float64)
                 best_beta = np.zeros(P, dtype=np.float64)
                 r = ch.copy()
                 active = np.zeros(P, dtype=np.bool_)
                 act_idx: list[int] = []
+                G_act = np.zeros((P, P), dtype=np.float64)
                 best_score = 1e300
                 best_lam = lam_max
                 best_df = 0
                 lam = lam_max
+                all_conv = True
 
                 for kl in range(n_lam):
                     sweeps = 0
+                    lam_conv = False
                     while sweeps < max_iter:
-                        while sweeps < max_iter and act_idx:
-                            sweeps += 1
-                            max_diff = 0.0
-                            for j in act_idx:
-                                old_b = beta[j]
-                                z = r[j] + old_b
-                                if z > lam:
-                                    new_b = z - lam
-                                elif z < -lam:
-                                    new_b = z + lam
-                                else:
-                                    new_b = 0.0
-                                diff = new_b - old_b
-                                if diff != 0.0:
-                                    beta[j] = new_b
-                                    r -= diff * G[j]
-                                    total_cd_updates += 1
-                                    max_diff = max(max_diff, abs(diff))
-                            if max_diff < cd_tol:
-                                break
+                        act_conv = True
+                        n_act = len(act_idx)
+                        if n_act > 0:
+                            idx_arr = np.asarray(act_idx, dtype=np.intp)
+                            beta_snap = beta[idx_arr].copy()
+                            r_act = r[idx_arr].copy()
+                            act_conv = False
+                            while sweeps < max_iter:
+                                sweeps += 1
+                                max_diff = 0.0
+                                for m in range(n_act):
+                                    j = act_idx[m]
+                                    old_b = beta[j]
+                                    z = r_act[m] + old_b
+                                    if z > lam:
+                                        new_b = z - lam
+                                    elif z < -lam:
+                                        new_b = z + lam
+                                    else:
+                                        new_b = 0.0
+                                    diff = new_b - old_b
+                                    if diff != 0.0:
+                                        beta[j] = new_b
+                                        r_act -= diff * G_act[m, :n_act]
+                                        total_cd_updates += 1
+                                        max_diff = max(max_diff, abs(diff))
+                                if max_diff < eff_tol:
+                                    act_conv = True
+                                    break
+                            for m in range(n_act):
+                                j = act_idx[m]
+                                delta = beta[j] - beta_snap[m]
+                                if delta != 0.0:
+                                    r -= delta * G[j]
+                        if not act_conv:
+                            break
 
                         entered = False
                         for j in range(P):
@@ -359,19 +386,29 @@ def solve_epflear_numpy(
                             rj = r[j]
                             if abs(rj) > lam:
                                 active[j] = True
+                                idx = len(act_idx)
                                 act_idx.append(j)
+                                if idx > 0:
+                                    prev = np.asarray(act_idx[:idx], dtype=np.intp)
+                                    vals = G[j, prev]
+                                    G_act[idx, :idx] = vals
+                                    G_act[:idx, idx] = vals
+                                G_act[idx, idx] = G[j, j]
                                 new_b = rj - lam if rj > lam else rj + lam
                                 beta[j] = new_b
                                 r -= new_b * G[j]
                                 total_cd_updates += 1
                                 entered = True
                         if not entered:
+                            lam_conv = True
                             break
                         sweeps += 1
 
+                    if not lam_conv:
+                        all_conv = False
                     df = int(np.count_nonzero(beta))
                     mse = max(float(y_var[h] - np.dot(beta, ch + r)), 1e-12)
-                    if kl == 0 or df < df_cap:
+                    if lam_conv and (kl == 0 or df < df_cap):
                         if criterion == 0:
                             score = W * math.log(mse) + 2.0 * df + (2.0 * df * (df + 1.0)) / (W - df - 1.0)
                         else:
@@ -385,6 +422,8 @@ def solve_epflear_numpy(
                         break
                     lam *= lambda_ratio
 
+                if all_conv:
+                    converged_fits += 1
                 fc_win[wi, ti, h] = ym[h] + float(np.dot(x_new, best_beta))
                 sel_lam[wi, ti, h] = best_lam
                 act_df[wi, ti, h] = float(best_df)
@@ -415,10 +454,12 @@ def solve_epflear_numpy(
         ea = np.abs(Y_test - fc_ens)
         eb = np.abs(Y_test - B)
         if use_l2:
+            d_daily = np.sqrt(np.sum(ea * ea, axis=1)) - np.sqrt(np.sum(eb * eb, axis=1))
             d_mat = ea * ea - eb * eb
         else:
+            d_daily = np.sum(ea, axis=1) - np.sum(eb, axis=1)
             d_mat = ea - eb
-        dm_daily[c], hln_daily[c] = compute_dm_hln_py(np.sum(d_mat, axis=1), nw_lags)
+        dm_daily[c], hln_daily[c] = compute_dm_hln_py(d_daily, nw_lags)
         for h in range(H):
             dm_hourly[c, h], hln_hourly[c, h] = compute_dm_hln_py(d_mat[:, h], nw_lags)
 
@@ -426,6 +467,7 @@ def solve_epflear_numpy(
         "n_test": n_test,
         "H": H,
         "n_win": n_win,
+        "converged_fits": converged_fits,
         "cd_updates": total_cd_updates,
         "metrics": metrics,
         "dm_daily": dm_daily,

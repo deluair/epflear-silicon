@@ -2,9 +2,9 @@
 
 /*
  * Fair scalar C baseline (-O3 -mcpu=native -fno-tree-vectorize -fno-slp-vectorize).
- * Implements the exact same Lago et al. (2021) LEAR multi-window covariance-update
- * active-set Lasso path, Cholesky Ridge benchmark, forecast metrics, and DM/HLN tests
- * as epflear_c_simd and epflear_arm64.
+ * Implements the exact same LEAR-variant multi-window active-submatrix Rank-8
+ * delayed-flush Lasso path, Cholesky Ridge benchmark, forecast metrics, and
+ * DM/HLN (h=1, Euclidean daily L2) tests as epflear_c_simd and epflear_arm64.
  */
 
 static inline double soft_thresh(double z, double lam) {
@@ -13,13 +13,30 @@ static inline double soft_thresh(double z, double lam) {
     return 0.0;
 }
 
+static inline void scalar_flush_k(
+    double * __restrict r,
+    const double * const *g,
+    const double *d,
+    uint32_t nb,
+    uint32_t n_pad
+) {
+    for (uint32_t b = 0; b < nb; b++) {
+        const double *gb = g[b];
+        const double db = d[b];
+        for (uint32_t i = 0; i < n_pad; i++) {
+            r[i] -= db * gb[i];
+        }
+    }
+}
+
 static uint64_t solve_epflear_scalar(
     const EpflInHeader *hdr,
     const double *X_all,
     const double *Y_all,
     const double *Y_naive,
     double *out_data,
-    double *scratch
+    double *scratch,
+    uint32_t *out_converged_fits
 ) {
     const uint32_t T = hdr->T;
     const uint32_t P = hdr->P;
@@ -53,6 +70,7 @@ static uint64_t solve_epflear_scalar(
     double *Yc_col = ptr;      ptr += (size_t)EPFL_HOURS * (size_t)W_pad_max;
     double *G = ptr;           ptr += (size_t)P_pad * (size_t)P_pad;
     double *Lchol = ptr;       ptr += (size_t)P_pad * (size_t)P_pad;
+    double *G_act = ptr;       ptr += (size_t)P_pad * (size_t)P_pad;
     double *C = ptr;           ptr += (size_t)EPFL_HOURS * (size_t)P_pad;
     double *mu_x = ptr;        ptr += P_pad;
     double *inv_sd = ptr;      ptr += P_pad;
@@ -60,6 +78,8 @@ static uint64_t solve_epflear_scalar(
     double *beta = ptr;        ptr += P_pad;
     double *best_beta = ptr;   ptr += P_pad;
     double *r = ptr;           ptr += P_pad;
+    double *r_act = ptr;       ptr += P_pad;
+    double *beta_snap = ptr;   ptr += P_pad;
     double *ym = ptr;          ptr += 32;
     double *y_var = ptr;       ptr += 32;
     double *dm_buf = ptr;      ptr += n_test;
@@ -79,6 +99,9 @@ static uint64_t solve_epflear_scalar(
     double *act_df = sel_lam + (size_t)n_win * (size_t)n_test * EPFL_HOURS;
 
     uint64_t total_cd_updates = 0;
+    uint32_t converged_fits = 0;
+    const double *buf_g[8];
+    double buf_d[8];
 
     for (uint32_t ti = 0; ti < n_test; ti++) {
         const uint32_t day_idx = t_start + ti;
@@ -221,7 +244,7 @@ static uint64_t solve_epflear_scalar(
                 }
             }
 
-            /* 6. Per-hour Lasso path with warm starts + active-set KKT CD + AICc/BIC */
+            /* 6. Per-hour Lasso path with active-submatrix G_act + Rank-8 delayed flush */
             uint32_t df_cap = (uint32_t)(df_cap_frac * (double)W);
             if (df_cap < 1U) df_cap = 1U;
             if (df_cap > W - 2U) df_cap = W - 2U;
@@ -239,8 +262,12 @@ static uint64_t solve_epflear_scalar(
                     fc_win[out_idx] = ym[h];
                     sel_lam[out_idx] = 0.0;
                     act_df[out_idx] = 0.0;
+                    converged_fits++;
                     continue;
                 }
+
+                double sd_y = sqrt(y_var[h]);
+                double eff_tol = cd_tol * (sd_y > 1.0 ? sd_y : 1.0);
 
                 for (uint32_t j = 0; j < P_pad; j++) {
                     beta[j] = 0.0;
@@ -253,55 +280,127 @@ static uint64_t solve_epflear_scalar(
                 double best_lam = lam_max;
                 uint32_t best_df = 0;
                 double lam = lam_max;
+                int all_conv = 1;
 
                 for (uint32_t kl = 0; kl < n_lam; kl++) {
                     uint32_t sweeps = 0;
+                    int lam_conv = 0;
                     while (sweeps < max_iter) {
-                        /* Inner active-set sweeps */
-                        while (sweeps < max_iter && n_act > 0) {
-                            sweeps++;
-                            double max_diff = 0.0;
+                        int act_conv = 1;
+                        if (n_act > 0U) {
+                            uint32_t n_pad = (n_act + 7U) & ~7U;
                             for (uint32_t m = 0; m < n_act; m++) {
                                 uint32_t j = act_idx[m];
-                                double old_b = beta[j];
-                                double z = r[j] + old_b;
-                                double new_b = soft_thresh(z, lam);
-                                double diff = new_b - old_b;
-                                if (diff != 0.0) {
-                                    beta[j] = new_b;
-                                    const double *gj = G + (size_t)j * P_pad;
-                                    for (uint32_t i = 0; i < P_pad; i++) {
-                                        r[i] -= diff * gj[i];
+                                beta_snap[m] = beta[j];
+                                r_act[m] = r[j];
+                            }
+                            for (uint32_t m = n_act; m < n_pad; m++) r_act[m] = 0.0;
+
+                            act_conv = 0;
+                            while (sweeps < max_iter) {
+                                sweeps++;
+                                double max_diff = 0.0;
+                                uint32_t nb = 0;
+                                for (uint32_t m = 0; m < n_act; m++) {
+                                    uint32_t j = act_idx[m];
+                                    double rj = r_act[m];
+                                    for (uint32_t b = 0; b < nb; b++) {
+                                        rj -= buf_g[b][m] * buf_d[b];
                                     }
-                                    total_cd_updates++;
-                                    double ad = fabs(diff);
-                                    if (ad > max_diff) max_diff = ad;
+                                    double old_b = beta[j];
+                                    double z = rj + old_b;
+                                    double new_b = soft_thresh(z, lam);
+                                    double diff = new_b - old_b;
+                                    if (diff != 0.0) {
+                                        beta[j] = new_b;
+                                        double ad = fabs(diff);
+                                        if (ad > max_diff) max_diff = ad;
+                                        buf_g[nb] = G_act + (size_t)m * P_pad;
+                                        buf_d[nb] = diff;
+                                        nb++;
+                                        if (nb == 8U) {
+                                            total_cd_updates += 8U;
+                                            scalar_flush_k(r_act, buf_g, buf_d, 8U, n_pad);
+                                            nb = 0;
+                                        }
+                                    }
+                                }
+                                if (nb > 0U) {
+                                    total_cd_updates += nb;
+                                    scalar_flush_k(r_act, buf_g, buf_d, nb, n_pad);
+                                }
+                                if (max_diff < eff_tol) {
+                                    act_conv = 1;
+                                    break;
                                 }
                             }
-                            if (max_diff < cd_tol) break;
+
+                            /* Flush net active-set delta into full r[0..P_pad-1] */
+                            uint32_t nb = 0;
+                            for (uint32_t m = 0; m < n_act; m++) {
+                                uint32_t j = act_idx[m];
+                                double delta = beta[j] - beta_snap[m];
+                                if (delta != 0.0) {
+                                    buf_g[nb] = G + (size_t)j * P_pad;
+                                    buf_d[nb] = delta;
+                                    nb++;
+                                    if (nb == 8U) {
+                                        scalar_flush_k(r, buf_g, buf_d, 8U, P_pad);
+                                        nb = 0;
+                                    }
+                                }
+                            }
+                            if (nb > 0U) {
+                                scalar_flush_k(r, buf_g, buf_d, nb, P_pad);
+                            }
                         }
+                        if (!act_conv) break;
 
                         /* Full KKT check & active-set entry */
                         uint32_t entered = 0;
+                        uint32_t nb = 0;
                         for (uint32_t j = 0; j < P; j++) {
                             if (inv_sd[j] == 0.0 || active[j]) continue;
                             double rj = r[j];
+                            for (uint32_t b = 0; b < nb; b++) {
+                                rj -= buf_g[b][j] * buf_d[b];
+                            }
                             if (fabs(rj) > lam) {
                                 active[j] = 1;
-                                act_idx[n_act++] = j;
+                                uint32_t idx = n_act++;
+                                act_idx[idx] = j;
+                                const double *gj = G + (size_t)j * P_pad;
+                                double *gact_new = G_act + (size_t)idx * P_pad;
+                                for (uint32_t k = 0; k < idx; k++) {
+                                    double v = gj[act_idx[k]];
+                                    gact_new[k] = v;
+                                    G_act[(size_t)k * P_pad + idx] = v;
+                                }
+                                gact_new[idx] = gj[j];
                                 double new_b = soft_thresh(rj, lam);
                                 beta[j] = new_b;
-                                const double *gj = G + (size_t)j * P_pad;
-                                for (uint32_t i = 0; i < P_pad; i++) {
-                                    r[i] -= new_b * gj[i];
-                                }
-                                total_cd_updates++;
                                 entered = 1;
+                                buf_g[nb] = gj;
+                                buf_d[nb] = new_b;
+                                nb++;
+                                if (nb == 8U) {
+                                    total_cd_updates += 8U;
+                                    scalar_flush_k(r, buf_g, buf_d, 8U, P_pad);
+                                    nb = 0;
+                                }
                             }
                         }
-                        if (!entered) break;
+                        if (nb > 0U) {
+                            total_cd_updates += nb;
+                            scalar_flush_k(r, buf_g, buf_d, nb, P_pad);
+                        }
+                        if (!entered) {
+                            lam_conv = 1;
+                            break;
+                        }
                         sweeps++;
                     }
+                    if (!lam_conv) all_conv = 0;
 
                     /* Evaluate df and MSE via exact identity: MSE = y_var - beta^T (c + r) */
                     uint32_t df = 0;
@@ -316,7 +415,8 @@ static uint64_t solve_epflear_scalar(
                     double mse = y_var[h] - dot;
                     if (mse < 1e-12) mse = 1e-12;
 
-                    if (kl == 0 || df < df_cap) {
+                    /* Require true convergence before accepting AICc/BIC candidate */
+                    if (lam_conv && (kl == 0U || df < df_cap)) {
                         double score;
                         if (criterion == 0U) {
                             double ddf = (double)df;
@@ -336,6 +436,7 @@ static uint64_t solve_epflear_scalar(
                     lam *= lam_ratio;
                 }
 
+                if (all_conv) converged_fits++;
                 double pred = ym[h];
                 for (uint32_t j = 0; j < P; j++) pred += x_new[j] * best_beta[j];
                 fc_win[out_idx] = pred;
@@ -360,7 +461,6 @@ static uint64_t solve_epflear_scalar(
     const double inv_obs = 1.0 / (double)n_obs;
     const double *Y_test = Y_all + (size_t)t_start * EPFL_HOURS;
 
-    /* Compute naive MAE first for rMAE denominator */
     double mae_naive = 0.0, sq_naive = 0.0, smape_naive = 0.0;
     for (size_t idx = 0; idx < n_obs; idx++) {
         double y = Y_test[idx];
@@ -408,16 +508,16 @@ static uint64_t solve_epflear_scalar(
 
     /* 9. Diebold-Mariano & Harvey-Leybourne-Newbold tests (4 comparisons):
      *   0: LEAR Ens vs Seasonal Naive (L1)
-     *   1: LEAR Ens vs Seasonal Naive (L2)
+     *   1: LEAR Ens vs Seasonal Naive (L2 Euclidean daily norm, squared hourly)
      *   2: LEAR Ens vs Ridge/OLS      (L1)
-     *   3: LEAR Ens vs Ridge/OLS      (L2)
+     *   3: LEAR Ens vs Ridge/OLS      (L2 Euclidean daily norm, squared hourly)
      */
     const double *bench_ptrs[4] = { Y_naive, Y_naive, fc_ridge, fc_ridge };
     const int is_l2[4] = { 0, 1, 0, 1 };
 
     for (uint32_t c = 0; c < 4U; c++) {
         const double *B = bench_ptrs[c];
-        /* Daily multivariate norm */
+        /* Daily multivariate norm (Lago et al. 2021: L1 = sum |e|, L2 = sqrt(sum e^2)) */
         for (uint32_t ti = 0; ti < n_test; ti++) {
             double la = 0.0, lb = 0.0;
             for (uint32_t h = 0; h < EPFL_HOURS; h++) {
@@ -432,7 +532,7 @@ static uint64_t solve_epflear_scalar(
                     lb += eb;
                 }
             }
-            dm_buf[ti] = la - lb;
+            dm_buf[ti] = is_l2[c] ? (sqrt(la) - sqrt(lb)) : (la - lb);
         }
         compute_dm_hln(dm_buf, n_test, nw_lags, &dm_daily[c], &hln_daily[c]);
 
@@ -454,6 +554,7 @@ static uint64_t solve_epflear_scalar(
         }
     }
 
+    *out_converged_fits = converged_fits;
     return total_cd_updates;
 }
 
@@ -554,9 +655,9 @@ int main(int argc, char **argv) {
     uint32_t W_pad_max = (max_w + 3U) & ~3U;
     size_t scratch_doubles = (size_t)P_pad * W_pad_max
                            + (size_t)EPFL_HOURS * W_pad_max
-                           + 2ULL * P_pad * P_pad
+                           + 3ULL * P_pad * P_pad
                            + (size_t)EPFL_HOURS * P_pad
-                           + 8ULL * P_pad + 64ULL + hdr.n_test + P_pad;
+                           + 10ULL * P_pad + 64ULL + hdr.n_test + P_pad;
     size_t scratch_size = scratch_doubles * sizeof(double) + 4096U;
     double *scratch = (double *)mmap(NULL, scratch_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (scratch == MAP_FAILED) {
@@ -572,9 +673,10 @@ int main(int argc, char **argv) {
     const double *Y_naive = Y_all + (size_t)hdr.T * hdr.H;
     double *out_data = (double *)(out_buf + sizeof(EpflOutHeader));
 
+    uint32_t converged_fits = 0;
     uint64_t freq = read_cntfrq();
     uint64_t t0 = read_cntvct();
-    uint64_t cd_updates = solve_epflear_scalar(&hdr, X_all, Y_all, Y_naive, out_data, scratch);
+    uint64_t cd_updates = solve_epflear_scalar(&hdr, X_all, Y_all, Y_naive, out_data, scratch, &converged_fits);
     uint64_t t1 = read_cntvct();
     uint64_t ticks = t1 - t0;
     double elapsed = (double)ticks / (double)freq;
@@ -603,6 +705,7 @@ int main(int argc, char **argv) {
     ohdr.n_test = hdr.n_test;
     ohdr.H = hdr.H;
     ohdr.n_win = hdr.n_win;
+    ohdr.converged_fits = converged_fits;
     ohdr.ticks = ticks;
     ohdr.freq = freq;
     ohdr.cd_updates = cd_updates;
