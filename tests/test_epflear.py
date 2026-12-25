@@ -442,6 +442,7 @@ def test_repo_zero_github_and_privacy() -> None:
     assert not (REPO_ROOT / ".github").exists()
     parts = [
         b"/" + b"Users/",
+        b"/" + b"home/",
         b"/" + b"tmp/",
         b"/" + b"Volumes/",
         b"@" + b"gmail.com",

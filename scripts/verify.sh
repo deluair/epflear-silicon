@@ -15,6 +15,7 @@ from pathlib import Path
 
 parts = [
     b"/" + b"Users/",
+    b"/" + b"home/",
     b"/" + b"tmp/",
     b"/" + b"Volumes/",
     b"@" + b"gmail.com",
