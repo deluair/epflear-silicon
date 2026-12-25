@@ -313,6 +313,12 @@ class Arm64Asm:
         self.emit((sf << 31) | 0x1A800000 | (rm << 16) | (cond << 12) | (rn << 5) | rd)
 
     # --- Memory (Integer) ---
+    def ldr_x_post(self, rt: int, rn: int, off: int) -> None:
+        _chk_gpr(rt)
+        _chk_gpr(rn, allow_31=True)
+        assert -256 <= off <= 255
+        self.emit(0xF8400400 | ((off & 0x1FF) << 12) | (rn << 5) | rt)
+
     def ldr_x(self, rt: int, rn: int, off: int = 0) -> None:
         _chk_gpr(rt)
         _chk_gpr(rn, allow_31=True)
@@ -593,9 +599,12 @@ class Arm64Asm:
         self.emit(0x1E600C00 | (vm << 16) | (cond << 12) | (vn << 5) | vd)
 
     # --- NEON Vector FP64 (.2d) Instructions ---
-    def movi_zero_16b(self, vd: int) -> None:
+    def movi_zero_2d(self, vd: int) -> None:
         _chk_vec(vd)
-        self.emit(0x4F000400 | vd)  # MOVI Vd.16B, #0
+        self.emit(0x6F00E400 | vd)  # MOVI Vd.2D, #0
+
+    def movi_zero_16b(self, vd: int) -> None:
+        self.movi_zero_2d(vd)
 
     def dup_2d_lane0(self, vd: int, vn: int) -> None:
         _chk_vec(vd); _chk_vec(vn)
@@ -620,6 +629,23 @@ class Arm64Asm:
     def fmls_2d(self, vd: int, vn: int, vm: int) -> None:
         _chk_vec(vd); _chk_vec(vn); _chk_vec(vm)
         self.emit(0x4EE0CC00 | (vm << 16) | (vn << 5) | vd)
+
+    def fmls_2d_elem(self, vd: int, vn: int, vm: int, idx: int) -> None:
+        _chk_vec(vd); _chk_vec(vn); _chk_vec(vm)
+        assert idx in (0, 1)
+        self.emit(0x4FC05000 | (vm << 16) | (idx << 11) | (vn << 5) | vd)
+
+    def fcmeq_2d_zero(self, vd: int, vn: int) -> None:
+        _chk_vec(vd); _chk_vec(vn)
+        self.emit(0x4EE0D800 | (vn << 5) | vd)  # FCMEQ Vd.2D, Vn.2D, #0.0
+
+    def add_2d(self, vd: int, vn: int, vm: int) -> None:
+        _chk_vec(vd); _chk_vec(vn); _chk_vec(vm)
+        self.emit(0x4EE08400 | (vm << 16) | (vn << 5) | vd)  # ADD Vd.2D, Vn.2D, Vm.2D
+
+    def addp_d(self, vd: int, vn: int) -> None:
+        _chk_vec(vd); _chk_vec(vn)
+        self.emit(0x5EF1B800 | (vn << 5) | vd)  # ADDP Dd, Vn.2D
 
     def faddp_2d(self, vd: int, vn: int, vm: int) -> None:
         _chk_vec(vd); _chk_vec(vn); _chk_vec(vm)
@@ -903,11 +929,90 @@ def emit_helpers(a: Arm64Asm) -> None:
     a.ret()
 
 
+def _emit_flush_r_8_body(
+    a: Arm64Asm,
+    r_src: int,
+    bufg_reg: int,
+    bufd_reg: int,
+    npad_reg: int,
+    pfx: str,
+) -> None:
+    """Emit 128-byte cache-line Rank-8 fused NEON residual update.
+
+    Clobbers ONLY x0..x10 and v0..v7, v16..v27.
+    Strictly preserves x11..x30 and v8..v15 (d8..d15).
+    """
+    if r_src != 0:
+        a.mov_reg(0, r_src)
+    # Load all 8 diffs with just 2 ldp_q into v24..v27 (indexed element fmls.2d)
+    a.ldp_q(24, 25, bufd_reg, 0)
+    a.ldp_q(26, 27, bufd_reg, 32)
+    # Load all 8 row pointers with 4 ldp_x into x4..x10 + x1 (reuse x1 last!)
+    a.ldp_x(4, 5, bufg_reg, 0)
+    a.ldp_x(6, 7, bufg_reg, 16)
+    a.ldp_x(8, 9, bufg_reg, 32)
+    a.ldp_x(10, 1, bufg_reg, 48)
+
+    # Note: npad_reg may be x3 (standalone) or x17 (inlined); use x2 as counter
+    a.lsr_imm(2, npad_reg, 4)          # x2 = n_pad / 16
+    a.cbz(2, f"{pfx}_tail8")
+    a.label(f"{pfx}_loop16")
+    a.ldp_q(0, 1, 0, 0)
+    a.ldp_q(2, 3, 0, 32)
+    a.ldp_q(16, 17, 0, 64)
+    a.ldp_q(18, 19, 0, 96)
+
+    for reg_g, reg_v, lane in [
+        (4, 24, 0), (5, 24, 1), (6, 25, 0), (7, 25, 1),
+        (8, 26, 0), (9, 26, 1), (10, 27, 0), (1, 27, 1),
+    ]:
+        a.ldp_q(4, 5, reg_g, 0)
+        a.fmls_2d_elem(0, 4, reg_v, lane)
+        a.fmls_2d_elem(1, 5, reg_v, lane)
+        a.ldp_q(6, 7, reg_g, 32)
+        a.fmls_2d_elem(2, 6, reg_v, lane)
+        a.fmls_2d_elem(3, 7, reg_v, lane)
+        a.ldp_q(20, 21, reg_g, 64)
+        a.fmls_2d_elem(16, 20, reg_v, lane)
+        a.fmls_2d_elem(17, 21, reg_v, lane)
+        a.ldp_q(22, 23, reg_g, 96)
+        a.add_imm(reg_g, reg_g, 128)
+        a.fmls_2d_elem(18, 22, reg_v, lane)
+        a.fmls_2d_elem(19, 23, reg_v, lane)
+
+    a.stp_q(0, 1, 0, 0)
+    a.stp_q(2, 3, 0, 32)
+    a.stp_q(16, 17, 0, 64)
+    a.stp_q(18, 19, 0, 96)
+    a.add_imm(0, 0, 128)
+    a.subs_imm(2, 2, 1)
+    a.b_cond(COND_NE, f"{pfx}_loop16")
+
+    a.label(f"{pfx}_tail8")
+    a.movz(2, 8)
+    a.and_reg(2, npad_reg, 2)
+    a.cbz(2, f"{pfx}_done")
+    a.ldp_q(0, 1, 0, 0); a.ldp_q(2, 3, 0, 32)
+    for reg_g, reg_v, lane in [
+        (4, 24, 0), (5, 24, 1), (6, 25, 0), (7, 25, 1),
+        (8, 26, 0), (9, 26, 1), (10, 27, 0), (1, 27, 1),
+    ]:
+        a.ldp_q(4, 5, reg_g, 0)
+        a.fmls_2d_elem(0, 4, reg_v, lane)
+        a.fmls_2d_elem(1, 5, reg_v, lane)
+        a.ldp_q(6, 7, reg_g, 32)
+        a.fmls_2d_elem(2, 6, reg_v, lane)
+        a.fmls_2d_elem(3, 7, reg_v, lane)
+    a.stp_q(0, 1, 0, 0); a.stp_q(2, 3, 0, 32)
+    a.label(f"{pfx}_done")
+
+
 def emit_neon_kernels(a: Arm64Asm) -> None:
     # ------------------------------------------------------------------
     # fn_syrk_4x4(x0=Xs_col, x1=G, x2=P_pad, x3=W_pad, d0=inv_W)
     # Computes symmetric G[P_pad x P_pad] = inv_W * Xs_col * Xs_col^T
-    # Uses 4x4 register-blocked NEON microkernel (v16..v31 = 16 FP64 accs).
+    # Uses 4x4 register-blocked NEON microkernel (v16..v31 = 16 FP64 accs)
+    # with true 256-bit pair loads (ldp q, q, [ptr], #32) across k.
     # P_pad is multiple of 8 (hence 4); W_pad is multiple of 4 (hence 2).
     # ------------------------------------------------------------------
     a.align_code(16)
@@ -925,7 +1030,7 @@ def emit_neon_kernels(a: Arm64Asm) -> None:
     a.mov_reg(22, 3)         # x22 = W_pad
     a.lsl_imm(23, 22, 3)     # x23 = W_pad * 8 (row stride in Xs_col)
     a.lsl_imm(24, 21, 3)     # x24 = P_pad * 8 (row stride in G)
-    a.dup_2d_lane0(15, 0)    # v15.2d = {inv_W, inv_W}
+    a.fmov_x_d(28, 0)        # x28 = raw bits of inv_W (frees v0..v15 in k loop!)
 
     a.movz(25, 0)            # x25 = i (0, 4, ..., P_pad - 4)
     a.label("syrk_i_loop")
@@ -952,40 +1057,33 @@ def emit_neon_kernels(a: Arm64Asm) -> None:
     a.add_reg(6, 5, 23)
     a.add_reg(7, 6, 23)
 
-    # Zero 16 accumulators v16..v31
+    # Zero 16 accumulators v16..v31 with movi.2d
     for r in range(16, 32):
-        a.movi_zero_16b(r)
+        a.movi_zero_2d(r)
 
-    # k loop: W_pad / 4 iterations (W_pad is always a multiple of 4) using 128-bit pair loads (ldp_q)
+    # k loop: W_pad / 4 iterations using 8 post-increment ldp_q (loads 32 doubles -> 32 fmla.2d)
     a.lsr_imm(9, 22, 2)
     a.label("syrk_k_loop")
-    # First 2-double chunk (offset 0)
-    a.ldr_q(0, 0, 0); a.ldr_q(1, 1, 0); a.ldr_q(2, 2, 0); a.ldr_q(3, 3, 0)
-    a.ldr_q(4, 4, 0); a.ldr_q(5, 5, 0); a.ldr_q(6, 6, 0); a.ldr_q(7, 7, 0)
+    a.ldp_q(0, 8, 0, 32, mode="post")
+    a.ldp_q(1, 9, 1, 32, mode="post")
+    a.ldp_q(2, 10, 2, 32, mode="post")
+    a.ldp_q(3, 11, 3, 32, mode="post")
+    a.ldp_q(4, 12, 4, 32, mode="post")
+    a.ldp_q(5, 13, 5, 32, mode="post")
+    a.ldp_q(6, 14, 6, 32, mode="post")
+    a.ldp_q(7, 15, 7, 32, mode="post")
     for row_a in range(4):
         for col_b in range(4):
             a.fmla_2d(16 + row_a * 4 + col_b, row_a, 4 + col_b)
-    # Second 2-double chunk (offset 16) + advance pointers by 32
-    a.ldr_q(0, 0, 16); a.add_imm(0, 0, 32)
-    a.ldr_q(1, 1, 16); a.add_imm(1, 1, 32)
-    a.ldr_q(2, 2, 16); a.add_imm(2, 2, 32)
-    a.ldr_q(3, 3, 16); a.add_imm(3, 3, 32)
-    a.ldr_q(4, 4, 16); a.add_imm(4, 4, 32)
-    a.ldr_q(5, 5, 16); a.add_imm(5, 5, 32)
-    a.ldr_q(6, 6, 16); a.add_imm(6, 6, 32)
-    a.ldr_q(7, 7, 16); a.add_imm(7, 7, 32)
     for row_a in range(4):
         for col_b in range(4):
-            a.fmla_2d(16 + row_a * 4 + col_b, row_a, 4 + col_b)
-
+            a.fmla_2d(16 + row_a * 4 + col_b, 8 + row_a, 12 + col_b)
     a.subs_imm(9, 9, 1)
     a.b_cond(COND_NE, "syrk_k_loop")
 
-    # Collapse 16 .2d accumulators -> 8 .2d vectors (rows 0..3, cols (0,1) & (2,3))
-    # Row 0: v16=(0,0)|(0,1), v17=(0,2)|(0,3)
-    # Row 1: v18=(1,0)|(1,1), v19=(1,2)|(1,3)
-    # Row 2: v20=(2,0)|(2,1), v21=(2,2)|(2,3)
-    # Row 3: v22=(3,0)|(3,1), v23=(3,2)|(3,3)
+    # Restore v15.2d = {inv_W, inv_W} and collapse 16 .2d accumulators -> 8 .2d vectors
+    a.fmov_d_x(15, 28)
+    a.dup_2d_lane0(15, 15)
     a.faddp_2d(16, 16, 17); a.fmul_2d(16, 16, 15)
     a.faddp_2d(17, 18, 19); a.fmul_2d(17, 17, 15)
     a.faddp_2d(18, 20, 21); a.fmul_2d(18, 18, 15)
@@ -1011,15 +1109,14 @@ def emit_neon_kernels(a: Arm64Asm) -> None:
     a.cmp_reg(26, 25)
     a.b_cond(COND_EQ, "syrk_j_next")
 
-    # Transpose 4x4 of 2x2 sub-blocks using trn1.2d / trn2.2d
-    a.trn1_2d(0, 16, 18)  # (0,0),(1,0)
-    a.trn2_2d(1, 16, 18)  # (0,1),(1,1)
-    a.trn1_2d(2, 20, 22)  # (2,0),(3,0)
-    a.trn2_2d(3, 20, 22)  # (2,1),(3,1)
-    a.trn1_2d(4, 17, 19)  # (0,2),(1,2)
-    a.trn2_2d(5, 17, 19)  # (0,3),(1,3)
-    a.trn1_2d(6, 21, 23)  # (2,2),(3,2)
-    a.trn2_2d(7, 21, 23)  # (2,3),(3,3)
+    a.trn1_2d(0, 16, 18)
+    a.trn2_2d(1, 16, 18)
+    a.trn1_2d(2, 20, 22)
+    a.trn2_2d(3, 20, 22)
+    a.trn1_2d(4, 17, 19)
+    a.trn2_2d(5, 17, 19)
+    a.trn1_2d(6, 21, 23)
+    a.trn2_2d(7, 21, 23)
 
     a.mul(10, 26, 24)
     a.add_reg(10, 20, 10)
@@ -1070,7 +1167,7 @@ def emit_neon_kernels(a: Arm64Asm) -> None:
     a.mov_reg(23, 4)         # W_pad
     a.lsl_imm(24, 23, 3)     # W_pad * 8
     a.lsl_imm(27, 22, 3)     # P_pad * 8
-    a.dup_2d_lane0(15, 0)    # inv_W
+    a.fmov_x_d(28, 0)        # raw bits of inv_W
 
     a.movz(25, 0)            # h = 0, 4, ..., 20
     a.label("gemm_h_loop")
@@ -1095,29 +1192,29 @@ def emit_neon_kernels(a: Arm64Asm) -> None:
     a.add_reg(7, 6, 24)
 
     for r in range(16, 32):
-        a.movi_zero_16b(r)
+        a.movi_zero_2d(r)
 
     a.lsr_imm(9, 23, 2)
     a.label("gemm_k_loop")
-    a.ldr_q(0, 0, 0); a.ldr_q(1, 1, 0); a.ldr_q(2, 2, 0); a.ldr_q(3, 3, 0)
-    a.ldr_q(4, 4, 0); a.ldr_q(5, 5, 0); a.ldr_q(6, 6, 0); a.ldr_q(7, 7, 0)
+    a.ldp_q(0, 8, 0, 32, mode="post")
+    a.ldp_q(1, 9, 1, 32, mode="post")
+    a.ldp_q(2, 10, 2, 32, mode="post")
+    a.ldp_q(3, 11, 3, 32, mode="post")
+    a.ldp_q(4, 12, 4, 32, mode="post")
+    a.ldp_q(5, 13, 5, 32, mode="post")
+    a.ldp_q(6, 14, 6, 32, mode="post")
+    a.ldp_q(7, 15, 7, 32, mode="post")
     for row_a in range(4):
         for col_b in range(4):
             a.fmla_2d(16 + row_a * 4 + col_b, row_a, 4 + col_b)
-    a.ldr_q(0, 0, 16); a.add_imm(0, 0, 32)
-    a.ldr_q(1, 1, 16); a.add_imm(1, 1, 32)
-    a.ldr_q(2, 2, 16); a.add_imm(2, 2, 32)
-    a.ldr_q(3, 3, 16); a.add_imm(3, 3, 32)
-    a.ldr_q(4, 4, 16); a.add_imm(4, 4, 32)
-    a.ldr_q(5, 5, 16); a.add_imm(5, 5, 32)
-    a.ldr_q(6, 6, 16); a.add_imm(6, 6, 32)
-    a.ldr_q(7, 7, 16); a.add_imm(7, 7, 32)
     for row_a in range(4):
         for col_b in range(4):
-            a.fmla_2d(16 + row_a * 4 + col_b, row_a, 4 + col_b)
+            a.fmla_2d(16 + row_a * 4 + col_b, 8 + row_a, 12 + col_b)
     a.subs_imm(9, 9, 1)
     a.b_cond(COND_NE, "gemm_k_loop")
 
+    a.fmov_d_x(15, 28)
+    a.dup_2d_lane0(15, 15)
     a.faddp_2d(16, 16, 17); a.fmul_2d(16, 16, 15)
     a.faddp_2d(17, 18, 19); a.fmul_2d(17, 17, 15)
     a.faddp_2d(18, 20, 21); a.fmul_2d(18, 18, 15)
@@ -1155,142 +1252,79 @@ def emit_neon_kernels(a: Arm64Asm) -> None:
     a.ret()
 
     # ------------------------------------------------------------------
-    # fn_flush_r_4(x0=r, x1=g0, x2=g1, x3=g2, x4=g3, x5=P_pad,
-    #              d0=d0, d1=d1, d2=d2, d3=d3)
-    # 128-byte cache-line (16 doubles = 8 independent accumulators v0..v3, v16..v19)
-    # Rank-4 NEON residual update. Preserves d8..d11 (uses v12..v15 for loads)!
-    # Clobbers: x0..x6, v0..v7, v12..v23
-    # ------------------------------------------------------------------
-    a.align_code(16)
-    a.label("fn_flush_r_4")
-    a.dup_2d_lane0(20, 0)
-    a.dup_2d_lane0(21, 1)
-    a.dup_2d_lane0(22, 2)
-    a.dup_2d_lane0(23, 3)
-    a.lsr_imm(6, 5, 4)          # P_pad / 16 full 128B cache lines
-    a.cbz(6, "fl4_tail8")
-    a.label("fl4_loop16")
-    # Load 16 doubles (128B cache line) of r into v0..v3, v16..v19
-    a.ldp_q(0, 1, 0, 0)
-    a.ldp_q(2, 3, 0, 32)
-    a.ldp_q(16, 17, 0, 64)
-    a.ldp_q(18, 19, 0, 96)
-
-    # Row g0 (v20)
-    a.ldp_q(4, 5, 1, 0); a.ldp_q(6, 7, 1, 32); a.ldp_q(12, 13, 1, 64); a.ldp_q(14, 15, 1, 96)
-    a.add_imm(1, 1, 128)
-    a.fmls_2d(0, 4, 20); a.fmls_2d(1, 5, 20); a.fmls_2d(2, 6, 20); a.fmls_2d(3, 7, 20)
-    a.fmls_2d(16, 12, 20); a.fmls_2d(17, 13, 20); a.fmls_2d(18, 14, 20); a.fmls_2d(19, 15, 20)
-
-    # Row g1 (v21)
-    a.ldp_q(4, 5, 2, 0); a.ldp_q(6, 7, 2, 32); a.ldp_q(12, 13, 2, 64); a.ldp_q(14, 15, 2, 96)
-    a.add_imm(2, 2, 128)
-    a.fmls_2d(0, 4, 21); a.fmls_2d(1, 5, 21); a.fmls_2d(2, 6, 21); a.fmls_2d(3, 7, 21)
-    a.fmls_2d(16, 12, 21); a.fmls_2d(17, 13, 21); a.fmls_2d(18, 14, 21); a.fmls_2d(19, 15, 21)
-
-    # Row g2 (v22)
-    a.ldp_q(4, 5, 3, 0); a.ldp_q(6, 7, 3, 32); a.ldp_q(12, 13, 3, 64); a.ldp_q(14, 15, 3, 96)
-    a.add_imm(3, 3, 128)
-    a.fmls_2d(0, 4, 22); a.fmls_2d(1, 5, 22); a.fmls_2d(2, 6, 22); a.fmls_2d(3, 7, 22)
-    a.fmls_2d(16, 12, 22); a.fmls_2d(17, 13, 22); a.fmls_2d(18, 14, 22); a.fmls_2d(19, 15, 22)
-
-    # Row g3 (v23)
-    a.ldp_q(4, 5, 4, 0); a.ldp_q(6, 7, 4, 32); a.ldp_q(12, 13, 4, 64); a.ldp_q(14, 15, 4, 96)
-    a.add_imm(4, 4, 128)
-    a.fmls_2d(0, 4, 23); a.fmls_2d(1, 5, 23); a.fmls_2d(2, 6, 23); a.fmls_2d(3, 7, 23)
-    a.fmls_2d(16, 12, 23); a.fmls_2d(17, 13, 23); a.fmls_2d(18, 14, 23); a.fmls_2d(19, 15, 23)
-
-    a.stp_q(0, 1, 0, 0); a.stp_q(2, 3, 0, 32); a.stp_q(16, 17, 0, 64); a.stp_q(18, 19, 0, 96)
-    a.add_imm(0, 0, 128)
-    a.subs_imm(6, 6, 1)
-    a.b_cond(COND_NE, "fl4_loop16")
-
-    a.label("fl4_tail8")
-    a.movz(6, 8)
-    a.and_reg(6, 5, 6)
-    a.cbz(6, "fl4_done")
-    a.ldp_q(0, 1, 0, 0); a.ldp_q(2, 3, 0, 32)
-    a.ldp_q(4, 5, 1, 0); a.ldp_q(6, 7, 1, 32)
-    a.ldp_q(12, 13, 2, 0); a.ldp_q(14, 15, 2, 32)
-    a.fmls_2d(0, 4, 20); a.fmls_2d(1, 5, 20); a.fmls_2d(2, 6, 20); a.fmls_2d(3, 7, 20)
-    a.ldp_q(4, 5, 3, 0); a.ldp_q(6, 7, 3, 32)
-    a.fmls_2d(0, 12, 21); a.fmls_2d(1, 13, 21); a.fmls_2d(2, 14, 21); a.fmls_2d(3, 15, 21)
-    a.ldp_q(12, 13, 4, 0); a.ldp_q(14, 15, 4, 32)
-    a.fmls_2d(0, 4, 22); a.fmls_2d(1, 5, 22); a.fmls_2d(2, 6, 22); a.fmls_2d(3, 7, 22)
-    a.fmls_2d(0, 12, 23); a.fmls_2d(1, 13, 23); a.fmls_2d(2, 14, 23); a.fmls_2d(3, 15, 23)
-    a.stp_q(0, 1, 0, 0); a.stp_q(2, 3, 0, 32)
-    a.label("fl4_done")
-    a.ret()
-
-    # ------------------------------------------------------------------
-    # fn_flush_r_8(x0=r, x1=buf_g[8], x2=buf_d[8], x3=P_pad)
-    # 128-byte cache-line Rank-8 fused NEON residual update!
-    # Preserves d8..d11 (uses v0..v7, v12..v31)!
-    # Clobbers: x0..x10, v0..v7, v12..v31
+    # fn_flush_r_8(x0=r, x1=buf_g[8], x2=buf_d[8], x3=n_pad)
+    # 128-byte cache-line Rank-8 fused NEON residual update.
+    # Strictly preserves x11..x30 and v8..v15!
     # ------------------------------------------------------------------
     a.align_code(16)
     a.label("fn_flush_r_8")
-    # Broadcast all 8 diffs into v24..v31
-    for b in range(8):
-        a.ldr_d(b, 2, b * 8)
-        a.dup_2d_lane0(24 + b, b)
-    # Load first 4 row pointers into x4..x7, next 4 into x8..x10 + x1 (reuse x1!)
-    a.ldr_x(4, 1, 0)
-    a.ldr_x(5, 1, 8)
-    a.ldr_x(6, 1, 16)
-    a.ldr_x(7, 1, 24)
-    a.ldr_x(8, 1, 32)
-    a.ldr_x(9, 1, 40)
-    a.ldr_x(10, 1, 48)
-    a.ldr_x(1, 1, 56)           # x1 = g7
-
-    a.lsr_imm(2, 3, 4)          # x2 = P_pad / 16
-    a.cbz(2, "fl8_tail8")
-    a.label("fl8_loop16")
-    a.ldp_q(0, 1, 0, 0)
-    a.ldp_q(2, 3, 0, 32)
-    a.ldp_q(16, 17, 0, 64)
-    a.ldp_q(18, 19, 0, 96)
-
-    for reg_g, reg_v in [(4, 24), (5, 25), (6, 26), (7, 27), (8, 28), (9, 29), (10, 30), (1, 31)]:
-        a.ldp_q(4, 5, reg_g, 0)
-        a.ldp_q(6, 7, reg_g, 32)
-        a.ldp_q(12, 13, reg_g, 64)
-        a.ldp_q(14, 15, reg_g, 96)
-        a.add_imm(reg_g, reg_g, 128)
-        a.fmls_2d(0, 4, reg_v); a.fmls_2d(1, 5, reg_v); a.fmls_2d(2, 6, reg_v); a.fmls_2d(3, 7, reg_v)
-        a.fmls_2d(16, 12, reg_v); a.fmls_2d(17, 13, reg_v); a.fmls_2d(18, 14, reg_v); a.fmls_2d(19, 15, reg_v)
-
-    a.stp_q(0, 1, 0, 0)
-    a.stp_q(2, 3, 0, 32)
-    a.stp_q(16, 17, 0, 64)
-    a.stp_q(18, 19, 0, 96)
-    a.add_imm(0, 0, 128)
-    a.subs_imm(2, 2, 1)
-    a.b_cond(COND_NE, "fl8_loop16")
-
-    a.label("fl8_tail8")
-    a.movz(2, 8)
-    a.and_reg(2, 3, 2)
-    a.cbz(2, "fl8_done")
-    a.ldp_q(0, 1, 0, 0); a.ldp_q(2, 3, 0, 32)
-    for reg_g, reg_v in [(4, 24), (5, 25), (6, 26), (7, 27), (8, 28), (9, 29), (10, 30), (1, 31)]:
-        a.ldp_q(4, 5, reg_g, 0); a.ldp_q(6, 7, reg_g, 32)
-        a.fmls_2d(0, 4, reg_v); a.fmls_2d(1, 5, reg_v); a.fmls_2d(2, 6, reg_v); a.fmls_2d(3, 7, reg_v)
-    a.stp_q(0, 1, 0, 0); a.stp_q(2, 3, 0, 32)
-    a.label("fl8_done")
+    _emit_flush_r_8_body(a, 0, 1, 2, 3, "fl8")
     a.ret()
 
     # ------------------------------------------------------------------
-    # fn_flush_r_k(x0=r, x1=buf_g_ptr, x2=buf_d_ptr, x3=nb, x4=P_pad)
-    # Flushes nb in {1..7} pending updates into r[0..P_pad-1].
-    # Fast leaf path (zero stack spills) for nb in {1, 2, 3}; preserves x11..x17, d8..d11!
+    # fn_flush_r_k(x0=r, x1=buf_g_ptr, x2=buf_d_ptr, x3=nb, x4=n_pad)
+    # 100% LEAF (ZERO stack spills, ZERO nested bl) for ALL nb in {1..7}!
+    # Preserves x11..x30 and v8..v15!
     # ------------------------------------------------------------------
     a.align_code(16)
     a.label("fn_flush_r_k")
     a.cbz(3, "flk_leaf_ret")
     a.cmp_imm(3, 4)
-    a.b_cond(COND_CS, "flk_ge4")
+    a.b_cond(COND_CC, "flk_small")
+
+    # nb >= 4: 100% leaf 128B Rank-4 pass preserving x0=orig_r, x1=buf_g, x2=buf_d, x3=nb, x4=n_pad
+    a.ldp_q(24, 25, 2, 0)       # v24=(d0,d1), v25=(d2,d3)
+    a.ldp_x(5, 6, 1, 0)         # x5=g0, x6=g1
+    a.ldp_x(7, 8, 1, 16)        # x7=g2, x8=g3
+    a.mov_reg(9, 0)             # x9 = running r_ptr
+    a.lsr_imm(10, 4, 4)         # x10 = n_pad / 16
+    a.cbz(10, "flk4_tail8")
+    a.label("flk4_loop16")
+    a.ldp_q(0, 1, 9, 0)
+    a.ldp_q(2, 3, 9, 32)
+    a.ldp_q(16, 17, 9, 64)
+    a.ldp_q(18, 19, 9, 96)
+    for reg_g, reg_v, lane in [(5, 24, 0), (6, 24, 1), (7, 25, 0), (8, 25, 1)]:
+        a.ldp_q(4, 5, reg_g, 0)
+        a.fmls_2d_elem(0, 4, reg_v, lane)
+        a.fmls_2d_elem(1, 5, reg_v, lane)
+        a.ldp_q(6, 7, reg_g, 32)
+        a.fmls_2d_elem(2, 6, reg_v, lane)
+        a.fmls_2d_elem(3, 7, reg_v, lane)
+        a.ldp_q(20, 21, reg_g, 64)
+        a.fmls_2d_elem(16, 20, reg_v, lane)
+        a.fmls_2d_elem(17, 21, reg_v, lane)
+        a.ldp_q(22, 23, reg_g, 96)
+        a.add_imm(reg_g, reg_g, 128)
+        a.fmls_2d_elem(18, 22, reg_v, lane)
+        a.fmls_2d_elem(19, 23, reg_v, lane)
+    a.stp_q(0, 1, 9, 0)
+    a.stp_q(2, 3, 9, 32)
+    a.stp_q(16, 17, 9, 64)
+    a.stp_q(18, 19, 9, 96)
+    a.add_imm(9, 9, 128)
+    a.subs_imm(10, 10, 1)
+    a.b_cond(COND_NE, "flk4_loop16")
+
+    a.label("flk4_tail8")
+    a.movz(10, 8)
+    a.and_reg(10, 4, 10)
+    a.cbz(10, "flk4_after")
+    a.ldp_q(0, 1, 9, 0); a.ldp_q(2, 3, 9, 32)
+    for reg_g, reg_v, lane in [(5, 24, 0), (6, 24, 1), (7, 25, 0), (8, 25, 1)]:
+        a.ldp_q(4, 5, reg_g, 0)
+        a.fmls_2d_elem(0, 4, reg_v, lane)
+        a.fmls_2d_elem(1, 5, reg_v, lane)
+        a.ldp_q(6, 7, reg_g, 32)
+        a.fmls_2d_elem(2, 6, reg_v, lane)
+        a.fmls_2d_elem(3, 7, reg_v, lane)
+    a.stp_q(0, 1, 9, 0); a.stp_q(2, 3, 9, 32)
+
+    a.label("flk4_after")
+    a.subs_imm(3, 3, 4)
+    a.b_cond(COND_EQ, "flk_leaf_ret")
+    a.add_imm(1, 1, 32)
+    a.add_imm(2, 2, 32)
 
     a.label("flk_small")
     a.cmp_imm(3, 1)
@@ -1298,80 +1332,89 @@ def emit_neon_kernels(a: Arm64Asm) -> None:
     a.cmp_imm(3, 2)
     a.b_cond(COND_EQ, "flk_2")
 
-    # nb == 3 (leaf, non-serial offset ldp/stp)
-    a.ldr_x(5, 1, 0)
-    a.ldr_x(6, 1, 8)
+    # nb == 3 (leaf, 128B loop + 64B tail, preserves v8..v15)
+    a.ldp_x(5, 6, 1, 0)
     a.ldr_x(7, 1, 16)
-    a.ldr_d(0, 2, 0); a.dup_2d_lane0(20, 0)
-    a.ldr_d(1, 2, 8); a.dup_2d_lane0(21, 1)
-    a.ldr_d(2, 2, 16); a.dup_2d_lane0(22, 2)
-    a.lsr_imm(4, 4, 3)
-    a.label("flk3_loop")
+    a.ldr_q(24, 2, 0)           # v24 = (d0, d1)
+    a.ldr_d(25, 2, 16)          # v25[0] = d2
+    a.lsr_imm(9, 4, 4)
+    a.cbz(9, "flk3_tail8")
+    a.label("flk3_loop16")
+    a.ldp_q(0, 1, 0, 0); a.ldp_q(2, 3, 0, 32); a.ldp_q(16, 17, 0, 64); a.ldp_q(18, 19, 0, 96)
+    for reg_g, reg_v, lane in [(5, 24, 0), (6, 24, 1), (7, 25, 0)]:
+        a.ldp_q(4, 5, reg_g, 0); a.fmls_2d_elem(0, 4, reg_v, lane); a.fmls_2d_elem(1, 5, reg_v, lane)
+        a.ldp_q(6, 7, reg_g, 32); a.fmls_2d_elem(2, 6, reg_v, lane); a.fmls_2d_elem(3, 7, reg_v, lane)
+        a.ldp_q(20, 21, reg_g, 64); a.fmls_2d_elem(16, 20, reg_v, lane); a.fmls_2d_elem(17, 21, reg_v, lane)
+        a.ldp_q(22, 23, reg_g, 96); a.add_imm(reg_g, reg_g, 128); a.fmls_2d_elem(18, 22, reg_v, lane); a.fmls_2d_elem(19, 23, reg_v, lane)
+    a.stp_q(0, 1, 0, 0); a.stp_q(2, 3, 0, 32); a.stp_q(16, 17, 0, 64); a.stp_q(18, 19, 0, 96)
+    a.add_imm(0, 0, 128)
+    a.subs_imm(9, 9, 1)
+    a.b_cond(COND_NE, "flk3_loop16")
+    a.label("flk3_tail8")
+    a.movz(9, 8)
+    a.and_reg(9, 4, 9)
+    a.cbz(9, "flk_leaf_ret")
     a.ldp_q(0, 1, 0, 0); a.ldp_q(2, 3, 0, 32)
-    a.ldp_q(4, 5, 5, 0); a.ldp_q(6, 7, 5, 32); a.add_imm(5, 5, 64)
-    a.ldp_q(12, 13, 6, 0); a.ldp_q(14, 15, 6, 32); a.add_imm(6, 6, 64)
-    a.fmls_2d(0, 4, 20); a.fmls_2d(1, 5, 20); a.fmls_2d(2, 6, 20); a.fmls_2d(3, 7, 20)
-    a.ldp_q(4, 5, 7, 0); a.ldp_q(6, 7, 7, 32); a.add_imm(7, 7, 64)
-    a.fmls_2d(0, 12, 21); a.fmls_2d(1, 13, 21); a.fmls_2d(2, 14, 21); a.fmls_2d(3, 15, 21)
-    a.fmls_2d(0, 4, 22); a.fmls_2d(1, 5, 22); a.fmls_2d(2, 6, 22); a.fmls_2d(3, 7, 22)
-    a.stp_q(0, 1, 0, 0); a.stp_q(2, 3, 0, 32); a.add_imm(0, 0, 64)
-    a.subs_imm(4, 4, 1)
-    a.b_cond(COND_NE, "flk3_loop")
+    for reg_g, reg_v, lane in [(5, 24, 0), (6, 24, 1), (7, 25, 0)]:
+        a.ldp_q(4, 5, reg_g, 0); a.fmls_2d_elem(0, 4, reg_v, lane); a.fmls_2d_elem(1, 5, reg_v, lane)
+        a.ldp_q(6, 7, reg_g, 32); a.fmls_2d_elem(2, 6, reg_v, lane); a.fmls_2d_elem(3, 7, reg_v, lane)
+    a.stp_q(0, 1, 0, 0); a.stp_q(2, 3, 0, 32)
     a.ret()
 
-    # nb == 2 (leaf)
+    # nb == 2 (leaf, 128B loop + 64B tail, preserves v8..v15)
     a.label("flk_2")
-    a.ldr_x(5, 1, 0)
-    a.ldr_x(6, 1, 8)
-    a.ldr_d(0, 2, 0); a.dup_2d_lane0(20, 0)
-    a.ldr_d(1, 2, 8); a.dup_2d_lane0(21, 1)
-    a.lsr_imm(4, 4, 3)
-    a.label("flk2_loop")
+    a.ldp_x(5, 6, 1, 0)
+    a.ldr_q(24, 2, 0)           # v24 = (d0, d1)
+    a.lsr_imm(9, 4, 4)
+    a.cbz(9, "flk2_tail8")
+    a.label("flk2_loop16")
+    a.ldp_q(0, 1, 0, 0); a.ldp_q(2, 3, 0, 32); a.ldp_q(16, 17, 0, 64); a.ldp_q(18, 19, 0, 96)
+    for reg_g, reg_v, lane in [(5, 24, 0), (6, 24, 1)]:
+        a.ldp_q(4, 5, reg_g, 0); a.fmls_2d_elem(0, 4, reg_v, lane); a.fmls_2d_elem(1, 5, reg_v, lane)
+        a.ldp_q(6, 7, reg_g, 32); a.fmls_2d_elem(2, 6, reg_v, lane); a.fmls_2d_elem(3, 7, reg_v, lane)
+        a.ldp_q(20, 21, reg_g, 64); a.fmls_2d_elem(16, 20, reg_v, lane); a.fmls_2d_elem(17, 21, reg_v, lane)
+        a.ldp_q(22, 23, reg_g, 96); a.add_imm(reg_g, reg_g, 128); a.fmls_2d_elem(18, 22, reg_v, lane); a.fmls_2d_elem(19, 23, reg_v, lane)
+    a.stp_q(0, 1, 0, 0); a.stp_q(2, 3, 0, 32); a.stp_q(16, 17, 0, 64); a.stp_q(18, 19, 0, 96)
+    a.add_imm(0, 0, 128)
+    a.subs_imm(9, 9, 1)
+    a.b_cond(COND_NE, "flk2_loop16")
+    a.label("flk2_tail8")
+    a.movz(9, 8)
+    a.and_reg(9, 4, 9)
+    a.cbz(9, "flk_leaf_ret")
     a.ldp_q(0, 1, 0, 0); a.ldp_q(2, 3, 0, 32)
-    a.ldp_q(4, 5, 5, 0); a.ldp_q(6, 7, 5, 32); a.add_imm(5, 5, 64)
-    a.ldp_q(12, 13, 6, 0); a.ldp_q(14, 15, 6, 32); a.add_imm(6, 6, 64)
-    a.fmls_2d(0, 4, 20); a.fmls_2d(1, 5, 20); a.fmls_2d(2, 6, 20); a.fmls_2d(3, 7, 20)
-    a.fmls_2d(0, 12, 21); a.fmls_2d(1, 13, 21); a.fmls_2d(2, 14, 21); a.fmls_2d(3, 15, 21)
-    a.stp_q(0, 1, 0, 0); a.stp_q(2, 3, 0, 32); a.add_imm(0, 0, 64)
-    a.subs_imm(4, 4, 1)
-    a.b_cond(COND_NE, "flk2_loop")
+    for reg_g, reg_v, lane in [(5, 24, 0), (6, 24, 1)]:
+        a.ldp_q(4, 5, reg_g, 0); a.fmls_2d_elem(0, 4, reg_v, lane); a.fmls_2d_elem(1, 5, reg_v, lane)
+        a.ldp_q(6, 7, reg_g, 32); a.fmls_2d_elem(2, 6, reg_v, lane); a.fmls_2d_elem(3, 7, reg_v, lane)
+    a.stp_q(0, 1, 0, 0); a.stp_q(2, 3, 0, 32)
     a.ret()
 
-    # nb == 1 (leaf)
+    # nb == 1 (leaf, 128B loop + 64B tail, preserves v8..v15)
     a.label("flk_1")
     a.ldr_x(5, 1, 0)
-    a.ldr_d(0, 2, 0); a.dup_2d_lane0(20, 0)
-    a.lsr_imm(4, 4, 3)
-    a.label("flk1_loop")
+    a.ldr_d(24, 2, 0)           # v24[0] = d0
+    a.lsr_imm(9, 4, 4)
+    a.cbz(9, "flk1_tail8")
+    a.label("flk1_loop16")
+    a.ldp_q(0, 1, 0, 0); a.ldp_q(2, 3, 0, 32); a.ldp_q(16, 17, 0, 64); a.ldp_q(18, 19, 0, 96)
+    a.ldp_q(4, 5, 5, 0); a.fmls_2d_elem(0, 4, 24, 0); a.fmls_2d_elem(1, 5, 24, 0)
+    a.ldp_q(6, 7, 5, 32); a.fmls_2d_elem(2, 6, 24, 0); a.fmls_2d_elem(3, 7, 24, 0)
+    a.ldp_q(20, 21, 5, 64); a.fmls_2d_elem(16, 20, 24, 0); a.fmls_2d_elem(17, 21, 24, 0)
+    a.ldp_q(22, 23, 5, 96); a.add_imm(5, 5, 128); a.fmls_2d_elem(18, 22, 24, 0); a.fmls_2d_elem(19, 23, 24, 0)
+    a.stp_q(0, 1, 0, 0); a.stp_q(2, 3, 0, 32); a.stp_q(16, 17, 0, 64); a.stp_q(18, 19, 0, 96)
+    a.add_imm(0, 0, 128)
+    a.subs_imm(9, 9, 1)
+    a.b_cond(COND_NE, "flk1_loop16")
+    a.label("flk1_tail8")
+    a.movz(9, 8)
+    a.and_reg(9, 4, 9)
+    a.cbz(9, "flk_leaf_ret")
     a.ldp_q(0, 1, 0, 0); a.ldp_q(2, 3, 0, 32)
-    a.ldp_q(4, 5, 5, 0); a.ldp_q(6, 7, 5, 32); a.add_imm(5, 5, 64)
-    a.fmls_2d(0, 4, 20); a.fmls_2d(1, 5, 20); a.fmls_2d(2, 6, 20); a.fmls_2d(3, 7, 20)
-    a.stp_q(0, 1, 0, 0); a.stp_q(2, 3, 0, 32); a.add_imm(0, 0, 64)
-    a.subs_imm(4, 4, 1)
-    a.b_cond(COND_NE, "flk1_loop")
+    a.ldp_q(4, 5, 5, 0); a.fmls_2d_elem(0, 4, 24, 0); a.fmls_2d_elem(1, 5, 24, 0)
+    a.ldp_q(6, 7, 5, 32); a.fmls_2d_elem(2, 6, 24, 0); a.fmls_2d_elem(3, 7, 24, 0)
+    a.stp_q(0, 1, 0, 0); a.stp_q(2, 3, 0, 32)
     a.label("flk_leaf_ret")
     a.ret()
-
-    # nb >= 4: flush first 4 via fn_flush_r_4, then tail-call flk_small for remaining (nb - 4)
-    a.label("flk_ge4")
-    a.stp_x(FP, LR, SP, -48, mode="pre")
-    a.stp_x(0, 1, SP, 16)
-    a.stp_x(2, 3, SP, 32)
-    a.mov_reg(5, 4)             # P_pad
-    a.ldr_d(0, 2, 0); a.ldr_d(1, 2, 8); a.ldr_d(2, 2, 16); a.ldr_d(3, 2, 24)
-    a.ldr_x(6, 1, 0); a.ldr_x(7, 1, 8); a.ldr_x(8, 1, 16); a.ldr_x(9, 1, 24)
-    a.mov_reg(1, 6); a.mov_reg(2, 7); a.mov_reg(3, 8); a.mov_reg(4, 9)
-    a.mov_reg(10, 5)
-    a.bl("fn_flush_r_4")
-    a.ldp_x(0, 1, SP, 16)
-    a.ldp_x(2, 3, SP, 32)
-    a.ldp_x(FP, LR, SP, 48, mode="post")
-    a.add_imm(1, 1, 32)
-    a.add_imm(2, 2, 32)
-    a.sub_imm(3, 3, 4)
-    a.mov_reg(4, 10)
-    a.cbz(3, "flk_leaf_ret")
-    a.b("flk_small")
 
     # ------------------------------------------------------------------
     # fn_dot_p_pad(x0=a, x1=b, x2=P_pad) -> d0 = sum a[i]*b[i] (P_pad mult 8)
@@ -1970,18 +2013,40 @@ def emit_solver(a: Arm64Asm) -> None:
     a.mul(9, 28, 21)
     a.add_reg(9, 23, 9)         # x9 = lj = Lchol + j * P_pad * 8
     a.ldr_d_reg(0, 27, 28)      # s = gi[j]
-    # NEON dot of li[0..j-1] and lj[0..j-1]
-    a.movi_zero_16b(1)
+    # 4-way unrolled NEON dot of li[0..j-1] and lj[0..j-1]
+    a.movi_zero_2d(1)
+    a.movi_zero_2d(5)
+    a.movi_zero_2d(6)
+    a.movi_zero_2d(7)
     a.mov_reg(10, 26)
     a.mov_reg(11, 9)
-    a.lsr_imm(12, 28, 1)
-    a.label("chol_k_vec")
+    a.lsr_imm(12, 28, 3)        # j / 8
+    a.cbz(12, "chol_k_vec2_init")
+    a.label("chol_k_vec8")
+    a.ldp_q(2, 3, 10, 32, mode="post")
+    a.ldp_q(16, 17, 10, 32, mode="post")
+    a.ldp_q(18, 19, 11, 32, mode="post")
+    a.ldp_q(20, 21, 11, 32, mode="post")
+    a.fmla_2d(1, 2, 18)
+    a.fmla_2d(5, 3, 19)
+    a.fmla_2d(6, 16, 20)
+    a.fmla_2d(7, 17, 21)
+    a.subs_imm(12, 12, 1)
+    a.b_cond(COND_NE, "chol_k_vec8")
+    a.fadd_2d(1, 1, 5)
+    a.fadd_2d(6, 6, 7)
+    a.fadd_2d(1, 1, 6)
+    a.label("chol_k_vec2_init")
+    a.movz(13, 6)
+    a.and_reg(12, 28, 13)
+    a.lsr_imm(12, 12, 1)
     a.cbz(12, "chol_k_odd")
+    a.label("chol_k_vec")
     a.ldr_q_post(2, 10, 16)
     a.ldr_q_post(3, 11, 16)
     a.fmla_2d(1, 2, 3)
-    a.sub_imm(12, 12, 1)
-    a.b("chol_k_vec")
+    a.subs_imm(12, 12, 1)
+    a.b_cond(COND_NE, "chol_k_vec")
     a.label("chol_k_odd")
     a.faddp_d(1, 1)
     a.fsub_d(0, 0, 1)
@@ -2001,15 +2066,35 @@ def emit_solver(a: Arm64Asm) -> None:
     a.label("chol_diag")
     a.ldr_d_reg(0, 27, 24)      # gi[i]
     a.fadd_d(0, 0, 8)           # + ridge_alpha
-    a.movi_zero_16b(1)
+    a.movi_zero_2d(1)
+    a.movi_zero_2d(5)
+    a.movi_zero_2d(6)
+    a.movi_zero_2d(7)
     a.mov_reg(10, 26)
-    a.lsr_imm(12, 24, 1)
-    a.label("chol_d_vec")
+    a.lsr_imm(12, 24, 3)
+    a.cbz(12, "chol_d_vec2_init")
+    a.label("chol_d_vec8")
+    a.ldp_q(2, 3, 10, 32, mode="post")
+    a.ldp_q(16, 17, 10, 32, mode="post")
+    a.fmla_2d(1, 2, 2)
+    a.fmla_2d(5, 3, 3)
+    a.fmla_2d(6, 16, 16)
+    a.fmla_2d(7, 17, 17)
+    a.subs_imm(12, 12, 1)
+    a.b_cond(COND_NE, "chol_d_vec8")
+    a.fadd_2d(1, 1, 5)
+    a.fadd_2d(6, 6, 7)
+    a.fadd_2d(1, 1, 6)
+    a.label("chol_d_vec2_init")
+    a.movz(13, 6)
+    a.and_reg(12, 24, 13)
+    a.lsr_imm(12, 12, 1)
     a.cbz(12, "chol_d_odd")
+    a.label("chol_d_vec")
     a.ldr_q_post(2, 10, 16)
     a.fmla_2d(1, 2, 2)
-    a.sub_imm(12, 12, 1)
-    a.b("chol_d_vec")
+    a.subs_imm(12, 12, 1)
+    a.b_cond(COND_NE, "chol_d_vec")
     a.label("chol_d_odd")
     a.faddp_d(1, 1)
     a.fsub_d(0, 0, 1)
@@ -2039,7 +2124,7 @@ def emit_solver(a: Arm64Asm) -> None:
     a.ldr_x(26, FP, S_R)        # x26 = z (reuse r)
     a.ldr_x(27, FP, S_BETA)     # x27 = beta
 
-    # Forward solve L * z = ch
+    # Forward solve L * z = ch (4-way unrolled NEON dot)
     a.movz(28, 0)               # i = 0 .. P - 1
     a.label("fsol_i")
     a.cmp_reg(28, 19)
@@ -2047,17 +2132,39 @@ def emit_solver(a: Arm64Asm) -> None:
     a.mul(9, 28, 21)
     a.add_reg(9, 23, 9)         # li
     a.ldr_d_reg(0, 25, 28)      # ch[i]
-    a.movi_zero_16b(1)
+    a.movi_zero_2d(1)
+    a.movi_zero_2d(5)
+    a.movi_zero_2d(6)
+    a.movi_zero_2d(7)
     a.mov_reg(10, 9)
     a.mov_reg(11, 26)
-    a.lsr_imm(12, 28, 1)
-    a.label("fsol_vec")
+    a.lsr_imm(12, 28, 3)
+    a.cbz(12, "fsol_vec2_init")
+    a.label("fsol_vec8")
+    a.ldp_q(2, 3, 10, 32, mode="post")
+    a.ldp_q(16, 17, 10, 32, mode="post")
+    a.ldp_q(18, 19, 11, 32, mode="post")
+    a.ldp_q(20, 21, 11, 32, mode="post")
+    a.fmla_2d(1, 2, 18)
+    a.fmla_2d(5, 3, 19)
+    a.fmla_2d(6, 16, 20)
+    a.fmla_2d(7, 17, 21)
+    a.subs_imm(12, 12, 1)
+    a.b_cond(COND_NE, "fsol_vec8")
+    a.fadd_2d(1, 1, 5)
+    a.fadd_2d(6, 6, 7)
+    a.fadd_2d(1, 1, 6)
+    a.label("fsol_vec2_init")
+    a.movz(13, 6)
+    a.and_reg(12, 28, 13)
+    a.lsr_imm(12, 12, 1)
     a.cbz(12, "fsol_odd")
+    a.label("fsol_vec")
     a.ldr_q_post(2, 10, 16)
     a.ldr_q_post(3, 11, 16)
     a.fmla_2d(1, 2, 3)
-    a.sub_imm(12, 12, 1)
-    a.b("fsol_vec")
+    a.subs_imm(12, 12, 1)
+    a.b_cond(COND_NE, "fsol_vec")
     a.label("fsol_odd")
     a.faddp_d(1, 1)
     a.fsub_d(0, 0, 1)
@@ -2074,24 +2181,52 @@ def emit_solver(a: Arm64Asm) -> None:
     a.add_imm(28, 28, 1)
     a.b("fsol_i")
 
-    # Backward solve L^T * beta = z
+    # Backward solve L^T * beta = z (4-way unrolled independent FMA accumulators)
     a.label("bsol_start")
     a.sub_imm(28, 19, 1)        # i = P - 1 down to 0
     a.label("bsol_i")
     a.ldr_d_reg(0, 26, 28)      # s = z[i]
     a.add_imm(9, 28, 1)         # k = i + 1
+    a.sub_reg(13, 19, 9)        # rem = P - (i + 1)
+    a.cbz(13, "bsol_k_done")
     a.mul(10, 9, 21)
     a.add_reg(10, 23, 10)
     a.add_reg(10, 10, 28, shift_amt=3)  # &Lchol[k*P_pad + i]
+    a.add_reg(11, 27, 9, shift_amt=3)   # &beta[k]
+    a.lsr_imm(12, 13, 2)        # rem / 4
+    a.cbz(12, "bsol_k_tail")
+    a.movi_zero_2d(5)
+    a.movi_zero_2d(6)
+    a.movi_zero_2d(7)
+    a.movi_zero_2d(16)
+    a.label("bsol_k4")
+    a.ldp_d(3, 4, 11, 16, mode="post")
+    a.ldp_d(17, 18, 11, 16, mode="post")
+    a.ldr_d(2, 10, 0); a.add_reg(10, 10, 21)
+    a.fmadd_d(5, 2, 3, 5)
+    a.ldr_d(19, 10, 0); a.add_reg(10, 10, 21)
+    a.fmadd_d(6, 19, 4, 6)
+    a.ldr_d(20, 10, 0); a.add_reg(10, 10, 21)
+    a.fmadd_d(7, 20, 17, 7)
+    a.ldr_d(21, 10, 0); a.add_reg(10, 10, 21)
+    a.fmadd_d(16, 21, 18, 16)
+    a.subs_imm(12, 12, 1)
+    a.b_cond(COND_NE, "bsol_k4")
+    a.fadd_d(5, 5, 6)
+    a.fadd_d(7, 7, 16)
+    a.fadd_d(5, 5, 7)
+    a.fsub_d(0, 0, 5)
+    a.label("bsol_k_tail")
+    a.movz(14, 3)
+    a.and_reg(12, 13, 14)
+    a.cbz(12, "bsol_k_done")
     a.label("bsol_k")
-    a.cmp_reg(9, 19)
-    a.b_cond(COND_CS, "bsol_k_done")
     a.ldr_d(2, 10, 0)
     a.add_reg(10, 10, 21)
-    a.ldr_d_reg(3, 27, 9)
+    a.ldr_d_post(3, 11, 8)
     a.fmsub_d(0, 2, 3, 0)
-    a.add_imm(9, 9, 1)
-    a.b("bsol_k")
+    a.subs_imm(12, 12, 1)
+    a.b_cond(COND_NE, "bsol_k")
     a.label("bsol_k_done")
     a.mul(10, 28, 21)
     a.add_reg(10, 23, 10)
@@ -2252,6 +2387,8 @@ def emit_solver(a: Arm64Asm) -> None:
 
     a.ldr_d(8, FP, S_LAM)       # d8 = lam
     a.ldr_d(9, FP, S_EFFTOL)    # d9 = eff_tol
+    a.fneg_d(11, 8)             # d11 = -lam (pinned across cd_act_while)
+    a.movi_zero_2d(12)          # d12 = +0.0 (pinned across cd_act_while)
     a.ldr_w(28, 10, 52)         # x28 = max_iter
     a.str_x(XZR, FP, S_SWEEPS)
     a.str_x(XZR, FP, S_LAMCONV)
@@ -2276,15 +2413,14 @@ def emit_solver(a: Arm64Asm) -> None:
     a.ldr_x(16, FP, S_RACT)
     a.movz(11, 0)
     a.label("cd_snap_loop")
-    a.cmp_reg(11, 13)
-    a.b_cond(COND_CS, "cd_snap_zpad")
     a.ldr_w_reg(17, 26, 11)     # j = act_idx[m]
     a.ldr_d_reg(0, 25, 17)      # beta[j]
     a.str_d_reg(0, 15, 11)      # beta_snap[m]
     a.ldr_d_reg(1, 24, 17)      # r[j]
     a.str_d_reg(1, 16, 11)      # r_act[m]
     a.add_imm(11, 11, 1)
-    a.b("cd_snap_loop")
+    a.cmp_reg(11, 13)
+    a.b_cond(COND_CC, "cd_snap_loop")
     a.label("cd_snap_zpad")
     a.cmp_reg(11, 14)
     a.b_cond(COND_CS, "cd_snap_done")
@@ -2294,16 +2430,16 @@ def emit_solver(a: Arm64Asm) -> None:
 
     a.label("cd_snap_done")
     a.str_x(XZR, FP, S_ACTCONV)
-    # Pin ALL hot loop state in registers across cd_act_while (preserved by fn_flush_r_8/k!):
-    # x13 = n_act, x15 = &buf_g, x16 = &buf_d, x17 = n_pad
+    # Pin ALL hot loop state in registers across cd_act_while (preserved by inlined fl8 & fn_flush_r_k!):
+    # x13 = n_act (>0), x15 = &buf_g, x16 = &buf_d, x17 = n_pad
     # x19 = sweeps (restored from S_P after), x20 = local_cd_upd (restored from S_PPAD after)
-    # x23 = G_act, x24 = r_act, x25 = beta, x26 = act_idx, x28 = max_iter
+    # x23 = G_act row ptr, x24 = r_act, x25 = beta, x26 = act_idx, x28 = max_iter
+    # d8 = lam, d9 = eff_tol, d10 = max_diff, d11 = -lam, d12 = +0.0
     a.ldr_x(19, FP, S_SWEEPS)
     a.movz(20, 0)               # local_cd_upd = 0
     a.add_imm(15, FP, S_BUFG)
     a.add_imm(16, FP, S_BUFD)
     a.mov_reg(17, 14)           # x17 = n_pad
-    a.ldr_x(23, FP, S_GACT)
     a.ldr_x(24, FP, S_RACT)
 
     a.label("cd_act_while")
@@ -2312,59 +2448,39 @@ def emit_solver(a: Arm64Asm) -> None:
 
     a.add_imm(19, 19, 1)
 
-    a.fmov_d_x(10, XZR)         # d10 = max_diff = 0.0
+    a.movi_zero_2d(10)          # d10 = max_diff = 0.0 (zero-cycle idiom)
     a.movz(11, 0)               # x11 = m = 0 .. n_act - 1
     a.movz(12, 0)               # x12 = nb = 0 (pending Rank-8 flush count)
-    a.ldr_x(23, FP, S_GACT)     # x23 = running G_act + m * P_pad * 8 pointer (zero mul in loop!)
+    a.ldr_x(23, FP, S_GACT)     # x23 = running G_act + m * P_pad * 8 pointer
 
+    # Bottom-tested active-coordinate loop (n_act > 0 guaranteed)
     a.label("cd_act_m_loop")
-    a.cmp_reg(11, 13)
-    a.b_cond(COND_CS, "cd_act_m_done")
-
     a.ldr_w_reg(14, 26, 11)     # x14 = j = act_idx[m]
     a.ldr_d_reg(0, 24, 11)      # d0 = rj = r_act[m]
-    a.ldr_d_reg(4, 25, 14)      # d4 = old_b = beta[j] (hoisted before fix_rj to hide load latency)
+    a.ldr_d_reg(4, 25, 14)      # d4 = old_b = beta[j] (hoisted to hide load latency)
 
-    # Apply delayed pending updates b = 0 .. nb-1 to scalar rj (2-way unrolled independent FMA chains)
+    # Apply delayed pending updates b = 0 .. nb-1 in exact sequential IEEE-754 order (bottom-tested)
     a.cbz(12, "cd_act_rj_ready")
-    a.movz(3, 0)
-    a.fmov_d_x(7, XZR)
-    a.sub_imm(4, 12, 1)         # x4 = nb - 1
-    a.label("cd_act_fix_pair")
-    a.cmp_reg(3, 4)
-    a.b_cond(COND_CS, "cd_act_fix_odd")
-    a.ldr_x_reg(0, 15, 3)
-    a.ldr_d_reg(2, 16, 3)
-    a.add_imm(5, 3, 1)
-    a.ldr_x_reg(6, 15, 5)
-    a.ldr_d_reg(5, 16, 5)
-    a.ldr_d_reg(1, 0, 11)
-    a.ldr_d_reg(6, 6, 11)
+    a.mov_reg(0, 15)            # ptr_g = &buf_g[0]
+    a.mov_reg(1, 16)            # ptr_d = &buf_d[0]
+    a.mov_reg(2, 12)            # cnt = nb
+    a.label("cd_act_fix_loop")
+    a.ldr_x_post(3, 0, 8)
+    a.ldr_d_reg(1, 3, 11)
+    a.ldr_d_post(2, 1, 8)
     a.fmsub_d(0, 1, 2, 0)
-    a.fmadd_d(7, 6, 5, 7)
-    a.add_imm(3, 3, 2)
-    a.b("cd_act_fix_pair")
-    a.label("cd_act_fix_odd")
-    a.cmp_reg(3, 12)
-    a.b_cond(COND_CS, "cd_act_fix_merge")
-    a.ldr_x_reg(0, 15, 3)
-    a.ldr_d_reg(1, 0, 11)
-    a.ldr_d_reg(2, 16, 3)
-    a.fmsub_d(0, 1, 2, 0)
-    a.label("cd_act_fix_merge")
-    a.fsub_d(0, 0, 7)
+    a.subs_imm(2, 2, 1)
+    a.b_cond(COND_NE, "cd_act_fix_loop")
     a.label("cd_act_rj_ready")
 
-    # Branchless soft-thresholding (8 FP64 insns): z = rj + old_b
-    a.fadd_d(0, 0, 4)           # d0 = z
-    a.fabs_d(1, 0)              # d1 = |z|
-    a.fsub_d(1, 1, 8)           # d1 = |z| - lam
-    a.fneg_d(3, 1)              # d3 = -(|z| - lam)
-    a.fcmp_d_zero(0)
-    a.fcsel_d(3, 1, 3, COND_GE) # d3 = sign(z) * (|z| - lam)
-    a.fmov_d_x(2, XZR)
-    a.fcmp_d_zero(1)
-    a.fcsel_d(1, 3, 2, COND_GT) # d1 = new_b (exact +0.0 if |z| <= lam)
+    # Branchless 6-insn critical-path-optimal soft-thresholding (d8=+lam, d11=-lam, d12=0.0)
+    a.fadd_d(0, 0, 4)           # d0 = z = rj + old_b
+    a.fcmp_d(0, 11)             # z vs -lam
+    a.fadd_d(1, 0, 8)           # z + lam
+    a.fcsel_d(1, 12, 1, COND_PL)  # (z >= -lam) ? 0.0 : z + lam
+    a.fsub_d(3, 0, 8)           # z - lam
+    a.fcmp_d(0, 8)              # z vs +lam
+    a.fcsel_d(1, 1, 3, COND_LE) # d1 = new_b
 
     a.fsub_d(5, 1, 4)           # d5 = diff = new_b - old_b
     a.fcmp_d_zero(5)
@@ -2383,18 +2499,16 @@ def emit_solver(a: Arm64Asm) -> None:
     a.cmp_imm(12, 8)
     a.b_cond(COND_CC, "cd_act_m_next")
 
+    # Inlined Rank-8 128B flush into r_act (zero bl/ret call overhead; preserves x11..x30 & v8..v15)
     a.add_imm(20, 20, 8)
-    a.mov_reg(0, 24)
-    a.mov_reg(1, 15)
-    a.mov_reg(2, 16)
-    a.mov_reg(3, 17)
-    a.bl("fn_flush_r_8")
+    _emit_flush_r_8_body(a, 24, 15, 16, 17, "cdfl8")
     a.movz(12, 0)
 
     a.label("cd_act_m_next")
     a.add_imm(11, 11, 1)
     a.add_reg(23, 23, 21)       # advance running G_act row pointer
-    a.b("cd_act_m_loop")
+    a.cmp_reg(11, 13)
+    a.b_cond(COND_CC, "cd_act_m_loop")
 
     a.label("cd_act_m_done")
     a.cbz(12, "cd_act_chk_tol")
@@ -2425,40 +2539,39 @@ def emit_solver(a: Arm64Asm) -> None:
     a.movz(11, 0)               # m = 0 .. n_act - 1
     a.movz(12, 0)               # nb = 0
     a.ldr_x(13, FP, S_NACT)
+    a.ldr_x(17, FP, S_BSNAP)    # hoist beta_snap ptr out of loop
+    a.add_imm(15, FP, S_BUFG)   # hoist &buf_g out of loop
+    a.add_imm(16, FP, S_BUFD)   # hoist &buf_d out of loop
     a.label("cd_net_loop")
-    a.cmp_reg(11, 13)
-    a.b_cond(COND_CS, "cd_net_done")
     a.ldr_w_reg(14, 26, 11)     # j = act_idx[m]
     a.ldr_d_reg(0, 25, 14)      # beta[j]
-    a.ldr_x(15, FP, S_BSNAP)
-    a.ldr_d_reg(1, 15, 11)      # beta_snap[m]
+    a.ldr_d_reg(1, 17, 11)      # beta_snap[m]
     a.fsub_d(0, 0, 1)           # delta = beta[j] - beta_snap[m]
     a.fcmp_d_zero(0)
     a.b_cond(COND_EQ, "cd_net_next")
-    a.mul(15, 14, 21)
-    a.add_reg(15, 23, 15)
-    a.add_imm(16, FP, S_BUFG)
-    a.str_x_reg(15, 16, 12)
-    a.add_imm(17, FP, S_BUFD)
-    a.str_d_reg(0, 17, 12)
+    a.mul(14, 14, 21)
+    a.add_reg(14, 23, 14)
+    a.str_x_reg(14, 15, 12)
+    a.str_d_reg(0, 16, 12)
     a.add_imm(12, 12, 1)
     a.cmp_imm(12, 8)
     a.b_cond(COND_CC, "cd_net_next")
     a.mov_reg(0, 24)
-    a.add_imm(1, FP, S_BUFG)
-    a.add_imm(2, FP, S_BUFD)
+    a.mov_reg(1, 15)
+    a.mov_reg(2, 16)
     a.mov_reg(3, 20)
     a.bl("fn_flush_r_8")
     a.movz(12, 0)
     a.label("cd_net_next")
     a.add_imm(11, 11, 1)
-    a.b("cd_net_loop")
+    a.cmp_reg(11, 13)
+    a.b_cond(COND_CC, "cd_net_loop")
 
     a.label("cd_net_done")
     a.cbz(12, "cd_net_chk_conv")
     a.mov_reg(0, 24)
-    a.add_imm(1, FP, S_BUFG)
-    a.add_imm(2, FP, S_BUFD)
+    a.mov_reg(1, 15)
+    a.mov_reg(2, 16)
     a.mov_reg(3, 12)
     a.mov_reg(4, 20)
     a.bl("fn_flush_r_k")
@@ -2467,36 +2580,34 @@ def emit_solver(a: Arm64Asm) -> None:
     a.ldr_x(9, FP, S_ACTCONV)
     a.cbz(9, "cd_path_conv")
 
-    # Full KKT check & active-set entry pass (j = 0 .. P - 1)
+    # Full KKT check & active-set entry pass (j = 0 .. P - 1, P >= 1 guaranteed)
     a.label("cd_kkt_pass")
     a.movz(11, 0)               # j = 0 .. P - 1
     a.movz(12, 0)               # nb = 0
     a.movz(13, 0)               # entered = 0
+    a.add_imm(15, FP, S_BUFG)   # hoist &buf_g (preserved by fl8/flk)
+    a.add_imm(16, FP, S_BUFD)   # hoist &buf_d (preserved by fl8/flk)
+    a.ldr_x(17, FP, S_INVSD)    # hoist inv_sd (preserved by fl8/flk)
     a.label("cd_kkt_j_loop")
-    a.cmp_reg(11, 19)
-    a.b_cond(COND_CS, "cd_kkt_done")
-
     a.ldrb_reg(14, 27, 11)      # active[j]
     a.cbnz(14, "cd_kkt_j_next")
-    a.ldr_x(15, FP, S_INVSD)
-    a.ldr_d_reg(0, 15, 11)
+    a.ldr_d_reg(0, 17, 11)      # inv_sd[j]
     a.fcmp_d_zero(0)
     a.b_cond(COND_EQ, "cd_kkt_j_next")
 
-    # Compute effective rj with pending KKT entries
+    # Compute effective rj with pending KKT entries (bottom-tested)
     a.ldr_d_reg(0, 24, 11)
     a.cbz(12, "cd_kkt_rj_ready")
-    a.add_imm(15, FP, S_BUFG)
-    a.add_imm(16, FP, S_BUFD)
-    a.movz(17, 0)
+    a.mov_reg(0, 15)
+    a.mov_reg(1, 16)
+    a.mov_reg(2, 12)
     a.label("cd_kkt_fix_rj")
-    a.ldr_x_reg(0, 15, 17)
-    a.ldr_d_reg(1, 0, 11)
-    a.ldr_d_reg(2, 16, 17)
+    a.ldr_x_post(3, 0, 8)
+    a.ldr_d_reg(1, 3, 11)
+    a.ldr_d_post(2, 1, 8)
     a.fmsub_d(0, 1, 2, 0)
-    a.add_imm(17, 17, 1)
-    a.cmp_reg(17, 12)
-    a.b_cond(COND_CC, "cd_kkt_fix_rj")
+    a.subs_imm(2, 2, 1)
+    a.b_cond(COND_NE, "cd_kkt_fix_rj")
     a.label("cd_kkt_rj_ready")
 
     a.fabs_d(1, 0)
@@ -2508,12 +2619,12 @@ def emit_solver(a: Arm64Asm) -> None:
     a.strb_reg(14, 27, 11)      # active[j] = 1
     a.ldr_x(14, FP, S_NACT)     # x14 = idx = n_act
     a.str_w_reg(11, 26, 14)     # act_idx[idx] = j
-    a.add_imm(15, 14, 1)
-    a.str_x(15, FP, S_NACT)
+    a.add_imm(5, 14, 1)
+    a.str_x(5, FP, S_NACT)
 
     # Populate symmetric G_act row idx and column idx from G[j, act_idx[0..idx]]
-    a.mul(15, 11, 21)
-    a.add_reg(15, 23, 15)       # x15 = gj = G + j * P_pad * 8
+    a.mul(5, 11, 21)
+    a.add_reg(5, 23, 5)         # x5 = gj = G + j * P_pad * 8
     a.ldr_x(0, FP, S_GACT)      # x0 = G_act
     a.mul(1, 14, 21)
     a.add_reg(1, 0, 1)          # x1 = gact_new = G_act + idx * P_pad * 8
@@ -2522,7 +2633,7 @@ def emit_solver(a: Arm64Asm) -> None:
     a.cmp_reg(2, 14)
     a.b_cond(COND_CS, "cd_kkt_gact_diag")
     a.ldr_w_reg(3, 26, 2)       # act_idx[k]
-    a.ldr_d_reg(4, 15, 3)       # v = gj[act_idx[k]]
+    a.ldr_d_reg(4, 5, 3)        # v = gj[act_idx[k]]
     a.str_d_reg(4, 1, 2)        # gact_new[k] = v
     a.mul(4, 2, 21)
     a.add_reg(4, 0, 4)
@@ -2530,7 +2641,7 @@ def emit_solver(a: Arm64Asm) -> None:
     a.add_imm(2, 2, 1)
     a.b("cd_kkt_gact_loop")
     a.label("cd_kkt_gact_diag")
-    a.ldr_d_reg(4, 15, 11)      # gj[j]
+    a.ldr_d_reg(4, 5, 11)       # gj[j]
     a.str_d_reg(4, 1, 14)       # gact_new[idx] = gj[j]
 
     # new_b = soft_thresh(rj, lam) (already know |rj| > lam; d0=rj, d1=|rj|)
@@ -2541,36 +2652,35 @@ def emit_solver(a: Arm64Asm) -> None:
     a.str_d_reg(1, 25, 11)      # beta[j] = new_b
     a.movz(13, 1)               # entered = 1
 
-    a.add_imm(16, FP, S_BUFG)
-    a.str_x_reg(15, 16, 12)
-    a.add_imm(17, FP, S_BUFD)
-    a.str_d_reg(1, 17, 12)
+    a.str_x_reg(5, 15, 12)
+    a.str_d_reg(1, 16, 12)
     a.add_imm(12, 12, 1)
     a.cmp_imm(12, 8)
     a.b_cond(COND_CC, "cd_kkt_j_next")
 
-    a.ldr_x(15, FP, S_CDUPD)
-    a.add_imm(15, 15, 8)
-    a.str_x(15, FP, S_CDUPD)
+    a.ldr_x(5, FP, S_CDUPD)
+    a.add_imm(5, 5, 8)
+    a.str_x(5, FP, S_CDUPD)
     a.mov_reg(0, 24)
-    a.add_imm(1, FP, S_BUFG)
-    a.add_imm(2, FP, S_BUFD)
+    a.mov_reg(1, 15)
+    a.mov_reg(2, 16)
     a.mov_reg(3, 20)
     a.bl("fn_flush_r_8")
     a.movz(12, 0)
 
     a.label("cd_kkt_j_next")
     a.add_imm(11, 11, 1)
-    a.b("cd_kkt_j_loop")
+    a.cmp_reg(11, 19)
+    a.b_cond(COND_CC, "cd_kkt_j_loop")
 
     a.label("cd_kkt_done")
     a.cbz(12, "cd_kkt_chk_ent")
-    a.ldr_x(15, FP, S_CDUPD)
-    a.add_reg(15, 15, 12)
-    a.str_x(15, FP, S_CDUPD)
+    a.ldr_x(5, FP, S_CDUPD)
+    a.add_reg(5, 5, 12)
+    a.str_x(5, FP, S_CDUPD)
     a.mov_reg(0, 24)
-    a.add_imm(1, FP, S_BUFG)
-    a.add_imm(2, FP, S_BUFD)
+    a.mov_reg(1, 15)
+    a.mov_reg(2, 16)
     a.mov_reg(3, 12)
     a.mov_reg(4, 20)
     a.bl("fn_flush_r_k")
@@ -2594,20 +2704,33 @@ def emit_solver(a: Arm64Asm) -> None:
     a.cbnz(9, "cd_conv_ok")
     a.str_x(XZR, FP, S_ALLCONV)
     a.label("cd_conv_ok")
-    # Count df and compute NEON dot beta . (ch + r)
-    a.movz(11, 0)               # df = 0
-    a.movz(12, 0)               # j = 0 .. P - 1
+    # Branchless 4-way NEON df count over beta[0..P_pad-1] (beta[P..P_pad-1] == 0.0):
+    # fcmeq.2d yields -1 for == 0.0 and 0 for != 0.0, so df = P_pad + sum(fcmeq.2d).
+    a.movi_zero_2d(0)
+    a.movi_zero_2d(1)
+    a.movi_zero_2d(2)
+    a.movi_zero_2d(3)
+    a.mov_reg(12, 25)           # beta
+    a.lsr_imm(13, 20, 3)        # P_pad / 8 (>= 1)
     a.label("df_cnt_loop")
-    a.cmp_reg(12, 19)
-    a.b_cond(COND_CS, "df_cnt_done")
-    a.ldr_d_reg(0, 25, 12)
-    a.fcmp_d_zero(0)
-    a.b_cond(COND_EQ, "df_cnt_skip")
-    a.add_imm(11, 11, 1)
-    a.label("df_cnt_skip")
-    a.add_imm(12, 12, 1)
-    a.b("df_cnt_loop")
-    a.label("df_cnt_done")      # x11 = df
+    a.ldp_q(4, 5, 12, 32, mode="post")
+    a.ldp_q(6, 7, 12, 32, mode="post")
+    a.fcmeq_2d_zero(4, 4)
+    a.fcmeq_2d_zero(5, 5)
+    a.fcmeq_2d_zero(6, 6)
+    a.fcmeq_2d_zero(7, 7)
+    a.add_2d(0, 0, 4)
+    a.add_2d(1, 1, 5)
+    a.add_2d(2, 2, 6)
+    a.add_2d(3, 3, 7)
+    a.subs_imm(13, 13, 1)
+    a.b_cond(COND_NE, "df_cnt_loop")
+    a.add_2d(0, 0, 1)
+    a.add_2d(2, 2, 3)
+    a.add_2d(0, 0, 2)
+    a.addp_d(0, 0)
+    a.fmov_x_d(11, 0)           # -count_zeros_in_P_pad
+    a.add_reg(11, 20, 11)       # x11 = df = P_pad - count_zeros_in_P_pad
 
     a.movi_zero_16b(0)
     a.movi_zero_16b(1)
